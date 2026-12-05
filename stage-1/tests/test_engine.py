@@ -832,7 +832,10 @@ def test_every_registered_policy_has_an_unpruned_cross_check():
 def test_policy_env_var_selects_and_rejects(monkeypatch):
     seed = make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)})
     monkeypatch.delenv("DISPATCH_POLICY", raising=False)
-    assert Engine(seed).policy.name == "reference"
+    assert Engine(seed).policy.name == "idle-takes-over"
+    assert type(Engine(seed).policy) is policy_module.IdleTakesOverPolicy
+    monkeypatch.setenv("DISPATCH_POLICY", "")
+    assert Engine(seed).policy.name == "idle-takes-over"
     monkeypatch.setenv("DISPATCH_POLICY", "reference")
     assert Engine(seed).policy.name == "reference"
     monkeypatch.setenv("DISPATCH_POLICY", "no-such-policy")

@@ -13,8 +13,9 @@ curl -s http://127.0.0.1:18080/health    # {"status":"ok"} once ready
   interfaces; publish it on any free host port (18080 above).
 - State lives under `/data` in the container (`DATA_DIR`). It survives a restart of the
   container, including `docker kill --signal KILL` followed by `docker start`.
-- `DISPATCH_POLICY` selects the dispatch policy; the default `reference` is the spec's §12
-  starting policy.
+- `DISPATCH_POLICY` selects the dispatch policy. The default is `idle-takes-over`.
+  `DISPATCH_POLICY=reference` selects the spec's §12 starting policy, the zero mark of the
+  score. The other registered names are rejected experiments, kept for the record.
 
 Stop and remove: `docker rm -f dispatch-stage-1`.
 

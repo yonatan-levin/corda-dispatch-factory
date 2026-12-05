@@ -2,7 +2,11 @@
 
 `reference` is the stage-1 §12 starting policy, implemented exactly as the team agreed to read
 it. It is the zero mark of the Dispatch score, so it must stay runnable beside any improved
-policy.
+policy (DISPATCH_POLICY=reference).
+
+The default is `idle-takes-over` (experiment E3, kept in checks/measure/ledger.md and confirmed
+by Reviwer). The other experiment policies were rejected; they stay registered as non-default
+options for the record.
 
 A policy object is attached to one Engine and has this interface:
 
@@ -608,7 +612,8 @@ POLICIES = {
     IdleFullValuePolicy.name: IdleFullValuePolicy,
 }
 
-DEFAULT_POLICY = ReferencePolicy.name
+# Stage-1 final policy: E3, kept on the design days and confirmed on the sealed days.
+DEFAULT_POLICY = IdleTakesOverPolicy.name
 
 
 def make_policy(name, engine):
