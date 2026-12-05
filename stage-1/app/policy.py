@@ -100,6 +100,15 @@ class ReferencePolicy:
             t = max(o["picked_up_at"] + ride, at)
         return t, dx, dy
 
+    @staticmethod
+    def _cannot_accept(rise, price):
+        """§12 acceptance test, as its negation: refuse unless 4 * rise >= 3 * price.
+
+        Subclasses (the measured experiments) replace only this predicate. It must be monotone
+        in rise (a larger rise never turns an acceptable placement into a refused one); that
+        keeps the pruning in place() exact."""
+        return 4 * rise < 3 * price
+
     # ----------------------------------------------------------------- interface
 
     def place(self, order, at):
@@ -110,13 +119,15 @@ class ReferencePolicy:
         never rises with lateness, so every other queued order's change in value is <= 0. Hence a
         position's rise is at most the new order's own value there, and the running rise of a
         suffix walk only falls. A candidate is dropped as soon as it can neither strictly beat the
-        best rise so far (ties keep the earlier courier and position) nor reach 3/4 of the price.
+        best rise so far (ties keep the earlier courier and position) nor be accepted
+        (_cannot_accept; 3/4 of the price for the reference). Only acceptable candidates are ever
+        kept as best, so best is None exactly when the order is refused.
         test_engine.py checks the pruned search against an unpruned one.
         """
         new = self._order_info(order)
         nrx, nry, ndx, ndy, nready, nprom, nprice, nride = new
         info = self._info
-        need = 3 * nprice  # accept iff 4 * rise >= 3 * price
+        cannot_accept = self._cannot_accept
         best = None  # (rise, courier_id, position)
 
         for cid in self.engine.courier_ids:
@@ -163,7 +174,7 @@ class ReferencePolicy:
                 if late > LATE_LIMIT:
                     continue
                 rise = late_value(nprice, late)
-                if 4 * rise < need or (best is not None and rise <= best[0]):
+                if cannot_accept(rise, nprice) or (best is not None and rise <= best[0]):
                     continue
                 t, x, y = arr, ndx, ndy
                 ok = True
@@ -184,7 +195,7 @@ class ReferencePolicy:
                         ok = False
                         break
                     rise += late_value(price, late) - vals[j]
-                    if 4 * rise < need or (best is not None and rise <= best[0]):
+                    if cannot_accept(rise, nprice) or (best is not None and rise <= best[0]):
                         ok = False
                         break
                     t, x, y = arr, dx, dy
@@ -192,7 +203,7 @@ class ReferencePolicy:
                     continue
                 best = (rise, cid, i)
 
-        if best is None:
+        if best is None:  # no feasible placement passes _cannot_accept
             return False
         _, cid, pos = best
         self.queues[cid].insert(pos, order["order_id"])
@@ -234,8 +245,39 @@ class ReferencePolicy:
                 self._info[oid] = self._order_info(order)
 
 
+class AcceptPositivePolicy(ReferencePolicy):
+    """Experiment E1 `accept-positive` (checks/measure/ledger.md, cause C1).
+
+    The §12 policy with one change, the acceptance test: accept iff a feasible placement exists
+    and its rise is > 0 (strict); otherwise 409 no_capacity. Placement search, tie-break,
+    impossible-queue exclusion, dispatch of queue heads and the engine's rule-4 net are unchanged.
+    """
+
+    name = "accept-positive"
+
+    @staticmethod
+    def _cannot_accept(rise, price):
+        return rise <= 0
+
+
+class AcceptHalfPolicy(ReferencePolicy):
+    """Experiment E1b `accept-half` (checks/measure/ledger.md, cause C1).
+
+    The §12 policy with one change, the acceptance test: accept iff 2 * rise >= price;
+    otherwise 409 no_capacity. Everything else is unchanged.
+    """
+
+    name = "accept-half"
+
+    @staticmethod
+    def _cannot_accept(rise, price):
+        return 2 * rise < price
+
+
 POLICIES = {
     ReferencePolicy.name: ReferencePolicy,
+    AcceptPositivePolicy.name: AcceptPositivePolicy,
+    AcceptHalfPolicy.name: AcceptHalfPolicy,
 }
 
 DEFAULT_POLICY = ReferencePolicy.name

@@ -18,7 +18,7 @@ if str(STAGE_DIR) not in sys.path:
 
 from app import policy as policy_module  # noqa: E402
 from app.engine import Engine  # noqa: E402
-from app.policy import ReferencePolicy  # noqa: E402
+from app.policy import AcceptHalfPolicy, AcceptPositivePolicy, ReferencePolicy  # noqa: E402
 from app.rules import late_value, split_price, travel_seconds  # noqa: E402
 
 
@@ -176,11 +176,33 @@ class UnprunedReferencePolicy(ReferencePolicy):
                 rise = value - old
                 if best is None or rise > best[0]:
                     best = (rise, cid, i)
-        if best is None or 4 * best[0] < 3 * order["price"]:
+        if best is None or self._cannot_accept(best[0], order["price"]):
             return False
         self.queues[best[1]].insert(best[2], order["order_id"])
         self._info[order["order_id"]] = new
         return True
+
+
+class UnprunedAcceptPositivePolicy(UnprunedReferencePolicy):
+    """E1 read literally: the unpruned search with E1's acceptance test."""
+
+    name = "unpruned-accept-positive"
+    _cannot_accept = staticmethod(AcceptPositivePolicy._cannot_accept)
+
+
+class UnprunedAcceptHalfPolicy(UnprunedReferencePolicy):
+    """E1b read literally: the unpruned search with E1b's acceptance test."""
+
+    name = "unpruned-accept-half"
+    _cannot_accept = staticmethod(AcceptHalfPolicy._cannot_accept)
+
+
+# Every registered policy and its literal, unpruned reading.
+UNPRUNED = {
+    "reference": UnprunedReferencePolicy,
+    "accept-positive": UnprunedAcceptPositivePolicy,
+    "accept-half": UnprunedAcceptHalfPolicy,
+}
 
 
 def check_invariants(engine):
@@ -442,6 +464,65 @@ def test_three_quarters_threshold():
     assert (status, body["error"]["code"]) == (409, "no_capacity")
 
 
+def test_accept_positive_threshold():
+    # 3/4 geometry: courier 100 or 150 blocks away, no ride, so late = arrival - prep - 900.
+    seed = make_seed({"rB": ((100, 0), 649), "rZ": ((150, 0), 300), "rP": ((150, 0), 301)},
+                     {"c1": (0, 0)})
+    # late 451 -> value 5396 < 3/4 of 7200: the reference refuses, E1 accepts and dispatches.
+    assert place(Engine(seed, policy="reference"), "rB", xy(100, 0), 7200, 0)[0] == 409
+    status, body = place(Engine(seed, policy="accept-positive"), "rB", xy(100, 0), 7200, 0)
+    assert status == 201
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": body["order"]["order_id"]}]
+    # Arrival 3000: prep 300 -> late 1800 -> value 0, a rise of 0, refused.
+    status, body = place(Engine(seed, policy="accept-positive"), "rZ", xy(150, 0), 1800, 0)
+    assert (status, body["error"]["code"]) == (409, "no_capacity")
+    # prep 301 -> late 1799 -> value floor(1800 * 1 / 1800) = 1 > 0, accepted.
+    assert place(Engine(seed, policy="accept-positive"), "rP", xy(150, 0), 1800, 0)[0] == 201
+
+
+def test_accept_positive_refuses_a_negative_rise():
+    # r1 at (0, 0) with no prep, one courier at the restaurant.
+    engine = Engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}), policy="accept-positive")
+    a = place(engine, "r1", xy(20, 0), 100000, 0)[1]   # dispatched at once, free at 400 at (20, 0)
+    assert a["dispatches"] == [{"courier_id": "c1", "order_id": a["order"]["order_id"]}]
+    c = place(engine, "r1", xy(0, 45), 100000, 0)[1]   # queued: arrival 1700, promised 1800
+    assert engine.policy.queues["c1"] == [c["order"]["order_id"]]
+    # D (price 1000, ride 100, promised 1000). Before C: D on time (+1000) but C arrives at 1900,
+    # 100 s late (-5556), rise -4556. After C: dispatched at 1700 > 1000, impossible.
+    status, body = place(engine, "r1", xy(0, 5), 1000, 0)
+    assert (status, body["error"]["code"]) == (409, "no_capacity")
+    assert engine.policy.queues["c1"] == [c["order"]["order_id"]]
+    assert engine.summary()["accepted"] == 2
+
+
+def test_accept_half_threshold():
+    # Courier 100 blocks away, no ride: late = 2000 - prep - 900.
+    seed = make_seed({"rA": ((100, 0), 200), "rB": ((100, 0), 199)}, {"c1": (0, 0)})
+    # prep 200 -> late 900 -> 3600, exactly half of 7200: accepted (reference refuses).
+    assert place(Engine(seed, policy="accept-half"), "rA", xy(100, 0), 7200, 0)[0] == 201
+    assert place(Engine(seed, policy="reference"), "rA", xy(100, 0), 7200, 0)[0] == 409
+    # prep 199 -> late 901 -> 3596 < 3600: refused.
+    status, body = place(Engine(seed, policy="accept-half"), "rB", xy(100, 0), 7200, 0)
+    assert (status, body["error"]["code"]) == (409, "no_capacity")
+
+
+@pytest.mark.parametrize("name", sorted(n for n in policy_module.POLICIES if n != "reference"))
+def test_experiments_keep_invariants_and_never_need_the_net_on_a_followed_day(name):
+    rng = random.Random(7)
+    seed = random_world(rng, 30, 20, 100, 300)
+    engine = Engine(seed, policy=name)
+    sim = Sim(engine, random_orders(rng, seed, 900, day=4 * 3600))
+    sim.run_until(4 * 3600 + 7200)
+    check_invariants(engine)
+    assert engine.stats() == {"policy": name, "net_dispatches": 0}
+    summary = engine.summary()
+    assert summary["accepted"] > 0 and summary["delivered"] == summary["accepted"]
+    for entry in sim.log:
+        ds = entry[-1].get("dispatches", [])
+        assert len({d["courier_id"] for d in ds}) == len(ds)
+        assert len({d["order_id"] for d in ds}) == len(ds)
+
+
 def test_queue_that_dispatches_an_order_after_its_promised_by_is_excluded():
     # One courier c1 at (0, 0), busy with A until 60. B (r2 at (40, 0), no ride, price 1000,
     # promised_by 961) waits in its queue and would be picked up at 860.
@@ -526,22 +607,28 @@ def test_reference_never_needs_the_net_and_keeps_invariants_on_a_followed_day():
     (3, 5, 4, 200, 205, 400, 2 * 3600, 2),       # nearly one point: queues of dozens
     (4, 40, 25, 100, 300, 800, 4 * 3600, 30),
 ])
-def test_pruned_placement_matches_unpruned_reading(monkeypatch, world_seed, n_rest, n_cour, lo, hi,
-                                                   n_orders, span, reach):
-    monkeypatch.setitem(policy_module.POLICIES, UnprunedReferencePolicy.name, UnprunedReferencePolicy)
+@pytest.mark.parametrize("policy", sorted(UNPRUNED))
+def test_pruned_placement_matches_unpruned_reading(monkeypatch, policy, world_seed, n_rest, n_cour,
+                                                   lo, hi, n_orders, span, reach):
+    unpruned = UNPRUNED[policy]
+    monkeypatch.setitem(policy_module.POLICIES, unpruned.name, unpruned)
     rng = random.Random(world_seed)
     seed = random_world(rng, n_rest, n_cour, lo, hi)
     orders = random_orders(rng, seed, n_orders, day=span, reach=reach)
     logs = []
-    for name in ("reference", UnprunedReferencePolicy.name):
+    for name in (policy, unpruned.name):
         sim = Sim(Engine(seed, policy=name), orders)
         sim.run_until(span + 4 * 3600)
         check_invariants(sim.engine)
         logs.append(sim.log)
     assert logs[0] == logs[1]
     accepted = sum(1 for e in logs[0] if e[0] == "order" and e[-2] == 201)
-    print(f"\n[world {world_seed}] accepted {accepted} of {n_orders}")
+    print(f"\n[{policy}, world {world_seed}] accepted {accepted} of {n_orders}")
     assert accepted > 0
+
+
+def test_every_registered_policy_has_an_unpruned_cross_check():
+    assert sorted(UNPRUNED) == sorted(policy_module.POLICIES)
 
 
 def test_policy_env_var_selects_and_rejects(monkeypatch):
@@ -677,17 +764,19 @@ def test_same_calls_give_same_state_across_processes_and_hash_seeds():
 
 # --------------------------------------------------------------------------- performance
 
+@pytest.mark.parametrize("policy", sorted(policy_module.POLICIES))
 @pytest.mark.parametrize("label, lo, hi, span, reach", [
     ("whole map, whole day", 0, 399, 86400, 40),
     ("whole map, 4 h rush", 0, 399, 4 * 3600, 40),
     ("100x100 city, 3 h rush", 150, 249, 3 * 3600, 20),
     ("20x20 city, 2 h rush", 190, 209, 2 * 3600, 5),
 ])
-def test_place_order_timing_at_largest_size(label, lo, hi, span, reach):
+def test_place_order_timing_at_largest_size(label, lo, hi, span, reach, policy):
     """200 couriers, 300 restaurants, 5000 orders, couriers following every dispatch."""
     rng = random.Random(2026)
     seed = random_world(rng, 300, 200, lo, hi)
-    engine = Engine(seed, policy="reference")
+    engine = Engine(seed, policy=policy)
+    label = f"{policy}, {label}"
     sim = Sim(engine, random_orders(rng, seed, 5000, day=span, reach=reach))
     longest = [0]
     original_dispatch = engine.policy.dispatch
