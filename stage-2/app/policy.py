@@ -3,7 +3,8 @@
 `reference` is the stage-2 starting policy ("A starting policy" in stage-2.md), implemented as
 the team agreed to read it (shared contract I8). It is the zero mark of the stage-2 score and
 the stage-2 fallback, so it must stay runnable beside any improved policy
-(DISPATCH_POLICY=reference). The stage-1 experiment policies are not carried into stage 2 (I9).
+(DISPATCH_POLICY=reference). The stage-1 experiment policies are not carried into stage 2 (I9);
+`idle-takes-over` is the stage-2 experiment S2-E1, stage 1's E3 re-implemented for plans.
 
 A policy object is attached to one Engine and has this interface:
 
@@ -446,11 +447,128 @@ class ReferencePolicy:
         # the engine's rule-4 net takes it once it is past its promised_by.
 
 
+class IdleTakesOver:
+    """Experiment S2-E1 `idle-takes-over` (checks/measure/ledger.md, stage 2): stage 1's E3
+    carried to plans. A mixin placed before a ReferencePolicy subclass; it adds one step at the
+    end of dispatch(at, reporter), after the reference dispatches.
+
+    Each courier c that holds no order and has an empty plan (courier_id order) considers every
+    planned, undispatched order o in another courier k's plan:
+        arr_c(o) = max(at + travel(c, R_o), ready_o) + travel(R_o, D_o)   (c goes straight)
+        arr_k(o) = o's dropoff time in k's plan, walked from k's start state as in placement;
+                   the walk has no impossibility tests, so an impossible plan (R6/D3) is
+                   walked the same way.
+    o is a candidate iff arr_c(o) < arr_k(o). The chosen candidate has the largest value gain
+    value(arr_c) - value(arr_k) (§9 value at late = arrival - promised_by), then the largest time
+    saved arr_k - arr_c, then the lowest order_id. Its two stops leave k's plan, c's plan becomes
+    [pickup, dropoff], and o is dispatched to c in the same response with that route. Removing
+    stops never delays k's other stops, so only k's arrivals are walked again. A courier or an
+    order is never named twice. Placement, the threshold, the reference dispatch step, D1 and the
+    rule-4 net are unchanged.
+
+    The engine applies this response's dispatches after dispatch() returns, so a courier
+    dispatched to here still shows its old state: an idle one starts at (at, its location),
+    which is where and when it leaves.
+    """
+
+    def _arrivals(self, cid, at, taken):
+        """[(dropoff time, order_id)] for the planned orders of cid that are still undispatched
+        after this response's dispatches so far (`taken`)."""
+        s, t, x, y, _on, _ok = self._start(cid, at)
+        comp = self._compiled(cid)
+        plan = self.plans[cid]
+        orders = self.engine.orders
+        out = []
+        for k in range(s, len(comp)):
+            sx, sy, kind, ready, prom, price = comp[k]
+            t += SECONDS_PER_BLOCK * (abs(x - sx) + abs(y - sy))
+            if kind == PICKUP:
+                if t < ready:
+                    t = ready
+            else:
+                oid = plan[k][0]
+                if orders[oid]["status"] == "placed" and oid not in taken:
+                    out.append((t, oid))
+            x, y = sx, sy
+        return out
+
+    def dispatch(self, at, reporter):
+        out, routes = super().dispatch(at, reporter)
+        engine = self.engine
+        couriers = engine.couriers
+        plans = self.plans
+        takers = [cid for cid in engine.courier_ids
+                  if not plans[cid] and not couriers[cid]["order_ids"]]
+        if not takers:
+            return out, routes
+        taken = {}
+        for _, oid in out:
+            taken[oid] = True
+        arrivals = {}
+        for k in engine.courier_ids:
+            if self._planned[k]:
+                arr = self._arrivals(k, at, taken)
+                if arr:
+                    arrivals[k] = arr
+        if not arrivals:
+            return out, routes
+        info = self._info
+        for c in takers:
+            loc = couriers[c]["location"]
+            cx, cy = loc["x"], loc["y"]
+            best = None     # (gain, saved, order_id, k)
+            for k, arr in arrivals.items():
+                for arr_k, oid in arr:
+                    rx, ry, dx, dy, ready, prom, price = info[oid]
+                    pick = at + SECONDS_PER_BLOCK * (abs(cx - rx) + abs(cy - ry))
+                    if pick < ready:
+                        pick = ready
+                    arr_c = pick + SECONDS_PER_BLOCK * (abs(rx - dx) + abs(ry - dy))
+                    if arr_c >= arr_k:
+                        continue
+                    gain = late_value(price, arr_c - prom) - late_value(price, arr_k - prom)
+                    saved = arr_k - arr_c
+                    if (best is None or gain > best[0] or (gain == best[0] and (
+                            saved > best[1] or (saved == best[1] and oid < best[2])))):
+                        best = (gain, saved, oid, k)
+            if best is None:
+                continue
+            _, _, oid, k = best
+            plan = plans[k]
+            plan.remove((oid, "pickup"))
+            plan.remove((oid, "dropoff"))
+            self._planned[k] -= 1
+            self._drop_comp(k)
+            stops = [(oid, "pickup"), (oid, "dropoff")]
+            plans[c] = list(stops)
+            self._owner[oid] = c
+            self._drop_comp(c)
+            out.append((c, oid))
+            routes[c] = stops
+            taken[oid] = True
+            arr = self._arrivals(k, at, taken) if self._planned[k] else None
+            if arr:
+                arrivals[k] = arr
+            else:
+                del arrivals[k]
+                if not arrivals:
+                    break
+        return out, routes
+
+
+class IdleTakesOverPolicy(IdleTakesOver, ReferencePolicy):
+    """Experiment S2-E1 on `reference`."""
+
+    name = "idle-takes-over"
+
+
 POLICIES = {
     ReferencePolicy.name: ReferencePolicy,
+    IdleTakesOverPolicy.name: IdleTakesOverPolicy,
 }
 
-# Stage 2 starts from its starting policy; the carried stage-1 change (E3) is off (contract I9).
+# Stage 2 starts from its starting policy (contract I9). `idle-takes-over` is experiment S2-E1
+# (stage 1's E3 re-implemented for plans), selectable for measurement; it is not the default.
 DEFAULT_POLICY = ReferencePolicy.name
 
 
