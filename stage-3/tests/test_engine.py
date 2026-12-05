@@ -24,7 +24,7 @@ if str(STAGE_DIR) not in sys.path:
 
 from app import policy as policy_module  # noqa: E402
 from app.engine import Engine  # noqa: E402
-from app.policy import ReferencePolicy  # noqa: E402
+from app.policy import ReferencePolicy, ReplanScheduledPolicy  # noqa: E402
 from app.rules import Traffic, blocks, late_value, leg_share, split_price, travel_seconds  # noqa: E402
 
 
@@ -399,7 +399,41 @@ class UnprunedReferencePolicy(ReferencePolicy):
         return True
 
 
-UNPRUNED = {"reference": UnprunedReferencePolicy}
+class UnprunedReplanScheduledPolicy(ReplanScheduledPolicy):
+    """S3-E1 read literally: every value from scratch (I8, J9), every candidate built."""
+
+    name = "unpruned-replan-scheduled"
+    _plan_value = UnprunedReferencePolicy._plan_value
+
+    def _value(self, cid, at):
+        return self._plan_value(cid, list(self.plans[cid]), self._info, at)
+
+    def place(self, order, at, threshold=True):
+        new = self._order_info(order)
+        oid = order["order_id"]
+        infos = dict(self._info)
+        infos[oid] = new
+        best = None
+        for cid in self.engine.courier_ids:
+            plan = list(self.plans[cid])
+            s = 1 if self.engine.couriers[cid]["departed_at"] is not None else 0
+            old = self._plan_value(cid, plan, infos, at)
+            if old is None:
+                continue
+            for p in range(s, len(plan) + 1):
+                for q in range(p + 1, len(plan) + 2):
+                    cand = plan[:p] + [(oid, "pickup")] + plan[p:]
+                    cand.insert(q, (oid, "dropoff"))
+                    value = self._plan_value(cid, cand, infos, at)
+                    if value is not None and (best is None or value - old > best[0]):
+                        best = (value - old, cid, p, q)
+        if best is None or (threshold and self._cannot_accept(best[0], order["price"])):
+            return False
+        self._record(order, new, best[1], best[2], best[3])
+        return True
+
+
+UNPRUNED = {"reference": UnprunedReferencePolicy, "replan-scheduled": UnprunedReplanScheduledPolicy}
 
 
 def check_invariants(engine):
@@ -2032,3 +2066,114 @@ def test_request_timing_at_largest_size(label, lo, hi, span, reach, stage3):
     assert summary["delivered"] == summary["accepted"]
     assert mean < 0.05
     assert every[-1] < 0.25
+
+
+# --------------------------------------------------------------------------- S3-E1 replan-scheduled
+
+def replan_day(world_seed, table=RUSH, shifts=0.6, scheduled=0.3, caps=(1, 3), n_orders=350,
+               span=4 * 3600):
+    rng = random.Random(world_seed)
+    seed = random_world(rng, 15, 8, 100, 300, caps=caps, traffic=table)
+    if shifts:
+        seed = random_shifts(rng, seed, share=shifts, day=span)
+    return seed, random_orders(rng, seed, n_orders, day=span, reach=25, scheduled=scheduled), span
+
+
+@pytest.mark.parametrize("world_seed, table, shifts, scheduled, caps", [
+    (71, RUSH, 0.6, 0.3, (1, 3)),
+    (72, STEPS, 0.5, 0.4, (1, 4)),      # falling rate
+    (73, RISING, 0.0, 0.3, (1, 2)),     # monotone table, no shifts
+    (74, None, 0.8, 0.3, (1, 1)),       # capacity 1
+])
+def test_replan_scheduled_pruned_matches_unpruned_reading(monkeypatch, world_seed, table, shifts,
+                                                          scheduled, caps):
+    monkeypatch.setitem(policy_module.POLICIES, UnprunedReplanScheduledPolicy.name,
+                        UnprunedReplanScheduledPolicy)
+    seed, orders, span = replan_day(world_seed, table, shifts, scheduled, caps)
+    logs = []
+    for name in ("replan-scheduled", UnprunedReplanScheduledPolicy.name, "reference"):
+        sim = Sim(Engine(seed, policy=name), orders)
+        sim.run_until(span + 5 * 3600)
+        check_invariants(sim.engine)
+        logs.append(sim.log)
+    assert logs[0] == logs[1]
+    print(f"\n[world {world_seed}] replan-scheduled differs from reference: {logs[0] != logs[2]}")
+
+
+def test_replan_scheduled_is_deterministic_and_its_state_round_trips():
+    seed, orders, span = replan_day(75)
+    end = span + 5 * 3600
+    a = Sim(Engine(seed, policy="replan-scheduled"), orders)
+    a.run_until(end)
+    b = Sim(Engine(seed, policy="replan-scheduled"), orders)
+    b.run_until(end)
+    assert a.log == b.log
+    # mid-day state (with orders already re-placed) round-trips and the day continues the same
+    sim_a = Sim(Engine(seed, policy="replan-scheduled"), orders)
+    sim_a.run_until(2 * 3600 + 17)
+    state = json.loads(json.dumps(sim_a.engine.to_state()))
+    assert state["policy"]["name"] == "replan-scheduled" and state["policy"]["state"]["replaced"]
+    sim_b = Sim(Engine.from_state(state), orders)
+    sim_b.set_state(sim_a.state())
+    assert sim_b.engine.to_state() == sim_a.engine.to_state()
+    mark = len(sim_a.log)
+    sim_a.run_until(end)
+    sim_b.run_until(end)
+    assert sim_a.log[mark:] == sim_b.log and len(sim_b.log) > 100
+    assert sim_b.engine.to_state() == sim_a.engine.to_state()
+    assert sim_a.log == a.log
+    # a reference state (no "replaced") loads into the new policy
+    ref = Sim(Engine(seed, policy="reference"), orders)
+    ref.run_until(3600)
+    state = json.loads(json.dumps(ref.engine.to_state()))
+    state["policy"]["name"] = "replan-scheduled"
+    assert Engine.from_state(state).policy.to_state()["replaced"] == []
+
+
+def test_replan_scheduled_moves_a_scheduled_order_when_its_window_opens():
+    # S (scheduled, ready 4000, promised 5100) is placed on c1 at 0: a tie with c2, whose shift
+    # starts at 2000, goes to c1. X (price 100000) then goes to c1 before S: X out to (0, 150)
+    # and back pushes S to 1260 s late (value 1200). When S's window opens (tick at 2200), c2
+    # makes it on time (value 4000 > 1200): it is moved to c2 and dispatched there. The
+    # reference leaves it on c1.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 60)}, {"c1": (0, 0), "c2": (5, 0)}),
+                       {"c2": (2000, 30000)})
+    P, D = (lambda o: (o, "pickup")), (lambda o: (o, "dropoff"))    # plan stops are tuples
+    for name, moved in (("reference", False), ("replan-scheduled", True)):
+        engine = Engine(seed, policy=name)
+        s = place(engine, "r1", xy(10, 0), 4000, 0, scheduled_for=4000)[1]
+        assert s["dispatches"] == []
+        s = s["order"]["order_id"]
+        assert engine.policy.plans["c1"] == [P(s), D(s)]
+        status, body = place(engine, "r1", xy(0, 150), 100000, 100)
+        x = body["order"]["order_id"]
+        assert status == 201 and body["dispatches"] == [{"courier_id": "c1", "order_id": x}]
+        assert engine.policy.plans["c1"] == [P(x), D(x), P(s), D(s)]
+        assert engine.report("c1", "picked_up", x, 160)[0] == 200
+        assert engine.tick(2199)[1]["dispatches"] == []       # S's window opens at 2200
+        assert engine.policy.plans["c1"] == [D(x), P(s), D(s)]
+        body = engine.tick(2200)[1]
+        if moved:
+            assert body["dispatches"] == [{"courier_id": "c2", "order_id": s}]
+            assert engine.policy.plans == {"c1": [D(x)], "c2": [P(s), D(s)]}
+            assert engine.policy.to_state()["replaced"] == [s]
+        else:
+            assert body["dispatches"] == []
+            assert engine.policy.plans == {"c1": [D(x), P(s), D(s)], "c2": []}
+        # at most once: nothing moves again
+        plans = copy.deepcopy(engine.policy.plans)
+        engine.tick(2260)
+        assert engine.policy.plans == plans
+
+
+def test_replan_scheduled_keeps_an_order_when_no_courier_does_better():
+    # Only c1: re-placing S finds the same plan (r* == v_in - v_out), so it stays where it was.
+    seed = make_seed({"r1": ((0, 0), 60)}, {"c1": (0, 0)})
+    P, D = (lambda o: (o, "pickup")), (lambda o: (o, "dropoff"))
+    engine = Engine(seed, policy="replan-scheduled")
+    s = place(engine, "r1", xy(10, 0), 4000, 0, scheduled_for=4000)[1]["order"]["order_id"]
+    x = place(engine, "r1", xy(0, 150), 100000, 100)[1]["order"]["order_id"]
+    engine.report("c1", "picked_up", x, 160)
+    assert engine.tick(2200)[1]["dispatches"] == []
+    assert engine.policy.plans["c1"] == [D(x), P(s), D(s)]
+    assert engine.policy.to_state()["replaced"] == [s]

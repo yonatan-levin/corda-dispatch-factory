@@ -510,8 +510,154 @@ class ReferencePolicy:
         # the engine's rule-4 net takes it once it is past its promised_by.
 
 
+class ReplanScheduledPolicy(ReferencePolicy):
+    """S3-E1 `replan-scheduled` (pre-registered in checks/measure/ledger.md, stage 3): the
+    reference, plus one re-placement of each scheduled order when its dispatch window opens.
+
+    A scheduled order is committed to one courier when it is placed, hours ahead; by the time
+    its window opens that courier may have been pushed, delayed by late reports or be near the
+    end of its shift. At the start of dispatch(T), before the reference dispatch step, each
+    scheduled order that is planned, undispatched, whose window is open (T >= ready_at - 1800)
+    and that was not re-placed before qualifies; they are taken in (ready_at, order_id) order.
+    For each, with k the courier whose plan holds it:
+    - v_in is the I8 value of k's plan (None when that plan is impossible); its two stops are
+      taken out, and v_out is the value of k's plan without them;
+    - the I8 search over all couriers runs with the acceptance test off (adopt's search) and
+      gives the best placement p and its rise r*;
+    - if p exists and (v_in is None or r* > v_in - v_out) the order is recorded at p; otherwise
+      its stops go back where they were. When v_out is None but v_in is not (taking the order
+      out would leave k's plan impossible), the order goes back: the plan with it is the only
+      possible one.
+    - It is marked re-placed either way: at most once per order.
+    Then the reference dispatch step runs unchanged. Acceptance and the 3/4 test, D1, R6, K1,
+    K2 and the rule-4 net are the reference's. The plan value leaves out the fixed first stop
+    of a courier on its way, as place() does; that stop is never a planned order's stop.
+    """
+
+    name = "replan-scheduled"
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self._replaced = {}     # order_id -> True: re-placed once already (until delivered)
+        self._probe = None      # set while the search runs only to find a placement
+
+    def _value(self, cid, at):
+        """The I8 value of cid's plan from its start state, or None when the plan is
+        impossible (the walk of place())."""
+        engine = self.engine
+        rate = engine.traffic.rate
+        cap = engine.couriers[cid]["capacity"]
+        s, t, x, y, on, ok = self._start(cid, at)
+        if not ok:
+            return None
+        total = 0
+        comp = self._compiled(cid)
+        for k in range(s, len(comp)):
+            sx, sy, kind, ready, prom, price, lim = comp[k]
+            if kind == PICKUP:
+                if t > lim:
+                    return None
+                t += rate(t) * (abs(x - sx) + abs(y - sy))
+                if t < ready:
+                    t = ready
+                on += 1
+                if on > cap:
+                    return None
+            else:
+                t += rate(t) * (abs(x - sx) + abs(y - sy))
+                late = t - prom
+                if late > LATE_LIMIT:
+                    return None
+                total += late_value(price, late)
+                on -= 1
+            x, y = sx, sy
+        return total
+
+    def _record(self, order, info, cid, pickup_pos, dropoff_pos):
+        if self._probe is not None:
+            self._probe.append((cid, pickup_pos, dropoff_pos))
+            return
+        super()._record(order, info, cid, pickup_pos, dropoff_pos)
+
+    def _take_out(self, oid):
+        """Remove a planned, undispatched order from its plan: (courier, pickup position,
+        dropoff position in the plan with it, info)."""
+        cid = self._owner.pop(oid)
+        plan = self.plans[cid]
+        pi = plan.index((oid, "pickup"))
+        di = plan.index((oid, "dropoff"))
+        del plan[di]
+        del plan[pi]
+        self._planned[cid] -= 1
+        info = self._info.pop(oid)
+        self._drop_comp(cid)
+        return cid, pi, di, info
+
+    def _replan(self, at):
+        orders = self.engine.orders
+        due = []
+        for oid in self._owner:
+            o = orders[oid]
+            if (o["status"] == "placed" and o["scheduled_for"] is not None
+                    and oid not in self._replaced and at >= o["ready_at"] - DISPATCH_LEAD):
+                due.append((o["ready_at"], oid))
+        due.sort()
+        for _, oid in due:
+            self._replaced[oid] = True
+            order = orders[oid]
+            k = self._owner[oid]
+            v_in = self._value(k, at)
+            k, pi, di, info = self._take_out(oid)
+            v_out = self._value(k, at)
+            if v_out is None and v_in is not None:
+                self._record(order, info, k, pi, di)
+                continue
+            self._probe = []
+            try:
+                found = self.place(order, at, threshold=False)
+            finally:
+                probe, self._probe = self._probe, None
+            if found:
+                cid, p, q = probe[0]
+                before = v_out if cid == k else self._value(cid, at)
+                self._record(order, info, cid, p, q)
+                after = self._value(cid, at)
+                if v_in is None or after - before > v_in - v_out:
+                    continue            # moved (or kept at its place by the search)
+                self._take_out(oid)
+            self._record(order, info, k, pi, di)    # back where it was
+
+    def dispatch(self, at, reporter, request_at=None):
+        self._replan(at)
+        return super().dispatch(at, reporter, request_at)
+
+    def reported(self, courier_id, order_id, action):
+        super().reported(courier_id, order_id, action)
+        if action == "dropoff":
+            self._replaced.pop(order_id, None)
+
+    def forget(self, order_id):
+        super().forget(order_id)
+        self._replaced.pop(order_id, None)
+
+    def to_state(self):
+        state = super().to_state()
+        state["replaced"] = sorted(self._replaced)
+        return state
+
+    def load_state(self, state):
+        super().load_state(state)
+        self._replaced = {}
+        for oid in state.get("replaced", []):
+            oid = str(oid)
+            if oid not in self.engine.orders:
+                raise ValueError("policy state names an unknown order")
+            self._replaced[oid] = True
+
+
 POLICIES = {
     ReferencePolicy.name: ReferencePolicy,
+    ReplanScheduledPolicy.name: ReplanScheduledPolicy,
 }
 
 # Stage 3 starts from its starting policy; nothing is carried from stage 2 (J10).
