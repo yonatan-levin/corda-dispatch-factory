@@ -484,6 +484,119 @@ class LeastDelayIdlePolicy(IdleTakesOver, LeastDelayPolicy):
     name = "least-delay+idle"
 
 
+class ArrivalTiePlacement(ReferencePolicy):
+    """Placement for experiment E5: the §12 search with one change, the tie-break among the
+    placements with the maximal rise: the earliest arrival of the new order wins, then the
+    lowest courier_id, then the earliest position. Acceptance (_cannot_accept) is unchanged.
+
+    Pruning: the new order's arrival is known before the suffix walk, and the running rise only
+    falls along it, so a candidate is dropped when its rise is below the best rise, or equal to
+    it with an arrival no earlier than the best one (ties keep the earlier courier and position).
+    """
+
+    def place(self, order, at):
+        new = self._order_info(order)
+        nrx, nry, ndx, ndy, nready, nprom, nprice, nride = new
+        info = self._info
+        cannot_accept = self._cannot_accept
+        best = None  # (rise, arrival of the new order, courier_id, position)
+
+        for cid in self.engine.courier_ids:
+            queue = self.queues[cid]
+            t, x, y = self._next_free(cid, at)
+            starts = []
+            vals = []
+            feasible = True
+            for oid in queue:
+                rx, ry, dx, dy, ready, prom, price, ride = info[oid]
+                starts.append((t, x, y))
+                if t > prom:
+                    feasible = False
+                    break
+                pick = t + SECONDS_PER_BLOCK * (abs(x - rx) + abs(y - ry))
+                if pick < ready:
+                    pick = ready
+                arr = pick + ride
+                late = arr - prom
+                if late > LATE_LIMIT:
+                    feasible = False
+                    break
+                vals.append(late_value(price, late))
+                t, x, y = arr, dx, dy
+            if not feasible:
+                continue
+            starts.append((t, x, y))
+
+            n = len(queue)
+            for i in range(n + 1):
+                t, x, y = starts[i]
+                if t > nprom:
+                    break
+                pick = t + SECONDS_PER_BLOCK * (abs(x - nrx) + abs(y - nry))
+                if pick < nready:
+                    pick = nready
+                new_arr = pick + nride
+                late = new_arr - nprom
+                if late > LATE_LIMIT:
+                    continue
+                rise = late_value(nprice, late)
+                if cannot_accept(rise, nprice) or (best is not None and (
+                        rise < best[0] or (rise == best[0] and new_arr >= best[1]))):
+                    continue
+                t, x, y = new_arr, ndx, ndy
+                ok = True
+                for j in range(i, n):
+                    if (t, x, y) == starts[j]:
+                        break  # the rest of the queue is unchanged
+                    rx, ry, dx, dy, ready, prom, price, ride = info[queue[j]]
+                    if t > prom:
+                        ok = False
+                        break
+                    pick = t + SECONDS_PER_BLOCK * (abs(x - rx) + abs(y - ry))
+                    if pick < ready:
+                        pick = ready
+                    arr = pick + ride
+                    late = arr - prom
+                    if late > LATE_LIMIT:
+                        ok = False
+                        break
+                    rise += late_value(price, late) - vals[j]
+                    if cannot_accept(rise, nprice) or (best is not None and rise < best[0]):
+                        ok = False
+                        break
+                    t, x, y = arr, dx, dy
+                if not ok:
+                    continue
+                if best is None or rise > best[0] or (rise == best[0] and new_arr < best[1]):
+                    best = (rise, new_arr, cid, i)
+
+        if best is None:  # no feasible placement passes _cannot_accept
+            return False
+        _, _, cid, pos = best
+        self.queues[cid].insert(pos, order["order_id"])
+        info[order["order_id"]] = new
+        return True
+
+
+class IdleArrivalTiePolicy(IdleTakesOver, ArrivalTiePlacement):
+    """Experiment E5 `idle+arrival-tie`: E3 plus the earliest-arrival tie-break (measured
+    against `idle-takes-over`)."""
+
+    name = "idle+arrival-tie"
+
+
+class IdleFullValuePolicy(IdleTakesOver, ReferencePolicy):
+    """Experiment E6 `idle+full-value`: E3 plus one change, the acceptance test: accept iff
+    rise >= price, i.e. the new order is on time and no queued order loses value (a rise never
+    exceeds the price). Measured against `idle-takes-over`."""
+
+    name = "idle+full-value"
+
+    @staticmethod
+    def _cannot_accept(rise, price):
+        return rise < price
+
+
 POLICIES = {
     ReferencePolicy.name: ReferencePolicy,
     AcceptPositivePolicy.name: AcceptPositivePolicy,
@@ -491,6 +604,8 @@ POLICIES = {
     LeastDelayPolicy.name: LeastDelayPolicy,
     IdleTakesOverPolicy.name: IdleTakesOverPolicy,
     LeastDelayIdlePolicy.name: LeastDelayIdlePolicy,
+    IdleArrivalTiePolicy.name: IdleArrivalTiePolicy,
+    IdleFullValuePolicy.name: IdleFullValuePolicy,
 }
 
 DEFAULT_POLICY = ReferencePolicy.name

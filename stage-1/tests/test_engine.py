@@ -250,8 +250,61 @@ class UnprunedLeastDelayIdlePolicy(policy_module.IdleTakesOver, UnprunedLeastDel
     name = "unpruned-least-delay+idle"
 
 
+class UnprunedArrivalTieIdlePolicy(policy_module.IdleTakesOver, UnprunedReferencePolicy):
+    """E5 read literally: every candidate queue valued from scratch; max rise, then the
+    earliest arrival of the new order, then courier_id, then position; E3 dispatch."""
+
+    name = "unpruned-idle+arrival-tie"
+
+    def _queue_eval(self, queue_infos, start, new_index):
+        t, x, y = start
+        total = 0
+        new_arr = None
+        for k, (rx, ry, dx, dy, ready, prom, price, ride) in enumerate(queue_infos):
+            if t > prom:
+                return None
+            pick = max(t + travel_seconds(xy(x, y), xy(rx, ry)), ready)
+            arr = pick + ride
+            if arr - prom > 1800:
+                return None
+            total += late_value(price, arr - prom)
+            if k == new_index:
+                new_arr = arr
+            t, x, y = arr, dx, dy
+        return total, new_arr
+
+    def place(self, order, at):
+        new = self._order_info(order)
+        best = None
+        for cid in self.engine.courier_ids:
+            start = self._next_free(cid, at)
+            infos = [self._info[oid] for oid in self.queues[cid]]
+            old = self._queue_eval(infos, start, -1)
+            for i in range(len(infos) + 1):
+                cand = self._queue_eval(infos[:i] + [new] + infos[i:], start, i)
+                if cand is None:
+                    continue
+                rise, arr = cand[0] - old[0], cand[1]
+                if best is None or rise > best[0] or (rise == best[0] and arr < best[1]):
+                    best = (rise, arr, cid, i)
+        if best is None or self._cannot_accept(best[0], order["price"]):
+            return False
+        self.queues[best[2]].insert(best[3], order["order_id"])
+        self._info[order["order_id"]] = new
+        return True
+
+
+class UnprunedIdleFullValuePolicy(policy_module.IdleTakesOver, UnprunedReferencePolicy):
+    """E6 read literally: the unpruned search with E6's acceptance test; E3 dispatch."""
+
+    name = "unpruned-idle+full-value"
+    _cannot_accept = staticmethod(policy_module.IdleFullValuePolicy._cannot_accept)
+
+
 # Every registered policy and its literal, unpruned reading.
 UNPRUNED = {
+    "idle+arrival-tie": UnprunedArrivalTieIdlePolicy,
+    "idle+full-value": UnprunedIdleFullValuePolicy,
     "reference": UnprunedReferencePolicy,
     "accept-positive": UnprunedAcceptPositivePolicy,
     "accept-half": UnprunedAcceptHalfPolicy,
@@ -615,6 +668,40 @@ def test_idle_take_over_needs_an_idle_courier_with_an_empty_queue():
     queued = [oid for q in eng.policy.queues.values() for oid in q]
     assert queued == [d["order"]["order_id"]]
     check_invariants(eng)
+
+
+def test_arrival_tie_gives_a_tie_to_the_earliest_arrival_where_no_courier_is_idle():
+    # rA and rB share (0, 0); rA has no prep, rB 1000 s. c1 takes A1 (free at 800 at (0, 40));
+    # A2 goes to c2 (free at 200 at (10, 0)). B from rB is on time with either: c1 arrives at
+    # 1700, c2 at 1100. Nobody is idle, so E3 takes nothing over.
+    seed = make_seed({"rA": ((0, 0), 0), "rB": ((0, 0), 1000)}, {"c1": (0, 0), "c2": (0, 0)})
+    for name, expected in (("idle-takes-over", "c1"), ("idle+arrival-tie", "c2")):
+        engine = Engine(seed, policy=name)
+        a1 = place(engine, "rA", xy(0, 40), 5000, 0)[1]
+        assert a1["dispatches"][0]["courier_id"] == "c1"
+        a2 = place(engine, "rA", xy(10, 0), 5000, 0)[1]
+        assert a2["dispatches"][0]["courier_id"] == "c2"
+        b = place(engine, "rB", xy(0, 5), 5000, 0)[1]
+        assert b["dispatches"] == []
+        assert engine.policy.queues[expected] == [b["order"]["order_id"]], name
+        check_invariants(engine)
+
+
+def test_full_value_accepts_only_a_rise_equal_to_the_price():
+    # 3/4 geometry: courier 100 blocks away, no ride, late = 2000 - prep - 900.
+    seed = make_seed({"rA": ((100, 0), 650), "rT": ((100, 0), 1100)}, {"c1": (0, 0)})
+    # late 450 -> 5400 = 3/4 of 7200: E3 accepts, E6 refuses.
+    assert place(Engine(seed, policy="idle-takes-over"), "rA", xy(100, 0), 7200, 0)[0] == 201
+    status, body = place(Engine(seed, policy="idle+full-value"), "rA", xy(100, 0), 7200, 0)
+    assert (status, body["error"]["code"]) == (409, "no_capacity")
+    # late 0 -> full value: accepted.
+    assert place(Engine(seed, policy="idle+full-value"), "rT", xy(100, 0), 7200, 0)[0] == 201
+    # An on-time order whose every placement delays a queued order is refused.
+    engine = Engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}), policy="idle+full-value")
+    assert place(engine, "r1", xy(20, 0), 100000, 0)[0] == 201
+    assert place(engine, "r1", xy(0, 45), 100000, 0)[0] == 201
+    status, body = place(engine, "r1", xy(0, 5), 1000, 0)   # before C: C 100 s late
+    assert (status, body["error"]["code"]) == (409, "no_capacity")
 
 
 @pytest.mark.parametrize("name", sorted(n for n in policy_module.POLICIES if n != "reference"))
