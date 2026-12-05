@@ -13,8 +13,10 @@ curl -s http://127.0.0.1:18080/health    # {"status":"ok"} once ready
   interfaces; publish it on any free host port (18080 above).
 - State lives under `/data` in the container (`DATA_DIR`). It survives a restart of the
   container, including `docker kill --signal KILL` followed by `docker start`.
-- `DISPATCH_POLICY` selects the dispatch policy. The default, `reference`, is the stage-3
-  starting policy (the stage-2 plans with traffic, shifts and the 1,800 s dispatch window).
+- `DISPATCH_POLICY` selects the dispatch policy. The default is `replan-scheduled`: the stage-3
+  starting policy plus one re-placement of each scheduled order when its dispatch window opens.
+  `DISPATCH_POLICY=reference` selects the starting policy itself (the stage-2 plans with
+  traffic, shifts and the 1,800 s dispatch window).
 - The operations console is at `http://127.0.0.1:18080/console`. It is served by the service
   itself and loads nothing from another host; type the ops token and choose **Open**.
 - `POST /_test/import` accepts documents exported by this service and by the stage-1 and

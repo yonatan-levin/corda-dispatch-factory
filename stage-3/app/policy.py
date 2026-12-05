@@ -4,7 +4,7 @@
 reference (shared contract I8 with D1, R4 and R6) with exactly the spec's three changes, as the
 team reads them (J9). It is the zero mark of the stage-3 score and the stage-3 fallback, so it
 must stay runnable beside any improved policy (DISPATCH_POLICY=reference). Nothing is carried
-from stage 2's experiments (J10).
+from stage 2's experiments (J10). The default is `replan-scheduled` (S3-E1, below).
 
 A policy object is attached to one Engine and has this interface:
 
@@ -660,8 +660,9 @@ POLICIES = {
     ReplanScheduledPolicy.name: ReplanScheduledPolicy,
 }
 
-# Stage 3 starts from its starting policy; nothing is carried from stage 2 (J10).
-DEFAULT_POLICY = ReferencePolicy.name
+# The default is S3-E1 replan-scheduled, kept by the stage-3 measure (checks/measure/ledger.md);
+# the reference stays selectable (DISPATCH_POLICY=reference). Nothing is carried from stage 2 (J10).
+DEFAULT_POLICY = ReplanScheduledPolicy.name
 
 
 def make_policy(name, engine):

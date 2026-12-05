@@ -1145,10 +1145,18 @@ def test_every_registered_policy_has_an_unpruned_cross_check():
 
 def test_policy_env_var_selects_and_rejects(monkeypatch):
     seed = make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)})
+    # the default is replan-scheduled (S3-E1, kept by the stage-3 measure)
+    assert policy_module.DEFAULT_POLICY == "replan-scheduled"
     monkeypatch.delenv("DISPATCH_POLICY", raising=False)
-    assert Engine(seed).policy.name == "reference"
+    assert Engine(seed).policy.name == "replan-scheduled"
     monkeypatch.setenv("DISPATCH_POLICY", "")
+    assert Engine(seed).policy.name == "replan-scheduled"
+    # the reference stays selectable, by name and through the environment
+    assert Engine(seed, policy="reference").policy.name == "reference"
+    monkeypatch.setenv("DISPATCH_POLICY", "reference")
     assert Engine(seed).policy.name == "reference"
+    monkeypatch.setenv("DISPATCH_POLICY", "replan-scheduled")
+    assert Engine(seed).policy.name == "replan-scheduled"
     monkeypatch.setenv("DISPATCH_POLICY", "idle-takes-over")     # not carried into stage 2 (I9)
     with pytest.raises(ValueError):
         Engine(seed)

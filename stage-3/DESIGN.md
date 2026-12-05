@@ -29,6 +29,8 @@ places listed first. The engine and the policy are described in [`ENGINE.md`](EN
 - `POST /_test/import` accepts the exports of the stage-1, stage-2 and stage-3 services
   (see State transfer).
 - The console shows each courier's shift (see Console).
+- The default dispatch policy is `replan-scheduled` (S3-E1, kept by the stage-3 measure);
+  `DISPATCH_POLICY=reference` selects the starting policy (`app/policy.py`).
 
 Readings the team agreed for stage 3 (checks/stage-3/review/step1-interpretations.md):
 - `"traffic": null`, an empty list or a bool is 422; so is a courier `shift` that is null,
