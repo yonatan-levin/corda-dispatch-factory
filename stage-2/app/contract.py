@@ -1,4 +1,4 @@
-"""Request contract for the Dispatch HTTP service (stage 1).
+"""Request contract for the Dispatch HTTP service (stage 2).
 
 Everything here is pure: JSON parsing, body and query validation, the caller
 permission table and the signing of exported state documents. The HTTP layer
@@ -20,11 +20,19 @@ LIMIT_MIN = 1
 LIMIT_MAX = 200
 LIMIT_DEFAULT = 50
 KEY_MAX = 200
+CAPACITY_MIN = 1
+CAPACITY_MAX = 4
+CAPACITY_DEFAULT = 1
 
-EXPORT_FORMAT = "dispatch-state-export/stage-1/v1"
-# Constant signing key: export documents are only meant to round-trip through
+# Constant signing keys: export documents are only meant to round-trip through
 # this service, so a fixed key is enough to reject documents it did not produce.
-_EXPORT_KEY = b"dispatch-stage-1/export-signing-key/7f3a9c0e5b2d4861"
+EXPORT_FORMAT = "dispatch-state-export/stage-2/v1"
+_EXPORT_KEY = b"dispatch-stage-2/export-signing-key/c41d7e93a05b8f26"
+# Documents exported by the frozen stage-1 service (stage-1/app/contract.py) are
+# accepted for the upgrade: same document shape, stage-1 marker and key.
+STAGE1_EXPORT_FORMAT = "dispatch-state-export/stage-1/v1"
+_STAGE1_EXPORT_KEY = b"dispatch-stage-1/export-signing-key/7f3a9c0e5b2d4861"
+_EXPORT_KEYS = {EXPORT_FORMAT: _EXPORT_KEY, STAGE1_EXPORT_FORMAT: _STAGE1_EXPORT_KEY}
 
 
 class ValidationError(Exception):
@@ -157,7 +165,10 @@ def validate_reset(body):
     couriers, seen = [], set()
     for i, c in enumerate(body["couriers"]):
         where = "couriers[%d]" % i
-        _object(c, where, ("courier_id", "location", "token"))
+        if type(c) is dict and "capacity" in c:
+            _object(c, where, ("courier_id", "location", "token", "capacity"))
+        else:
+            _object(c, where, ("courier_id", "location", "token"))
         cid = _string(c["courier_id"], where + ".courier_id")
         if cid in seen:
             raise ValidationError("%s repeats courier_id %r" % (where, cid))
@@ -166,6 +177,10 @@ def validate_reset(body):
             "courier_id": cid,
             "location": _location(c["location"], where + ".location"),
             "token": token(c["token"], where + ".token"),
+            # A courier without capacity has capacity 1; the clean seed always carries it.
+            "capacity": _int_range(c["capacity"], where + ".capacity",
+                                   CAPACITY_MIN, CAPACITY_MAX)
+                        if "capacity" in c else CAPACITY_DEFAULT,
         })
 
     customers, seen = [], set()
@@ -254,6 +269,22 @@ def validate_limit(raw):
     return n
 
 
+_AS_OF_RE = re.compile(r"[0-9]{1,12}")
+
+
+def validate_as_of(raw, max_at):
+    """`as_of`: absent (None), or a time of the day, a decimal integer from 0 to
+    the highest accepted `at`. Anything else is a validation failure."""
+    if raw is None:
+        return None
+    if not _AS_OF_RE.fullmatch(raw):
+        raise ValidationError("as_of must be a decimal integer")
+    n = int(raw)
+    if n > max_at:
+        raise ValidationError("as_of must be from 0 to the highest accepted at (%d)" % max_at)
+    return n
+
+
 def validate_status(raw):
     if raw is None:
         return None
@@ -293,8 +324,8 @@ def bearer_token(value):
 
 # ---------------------------------------------------------------- export ----
 
-def sign_payload(canonical_payload_text):
-    return hmac.new(_EXPORT_KEY, canonical_payload_text.encode("ascii"),
+def sign_payload(canonical_payload_text, fmt=EXPORT_FORMAT):
+    return hmac.new(_EXPORT_KEYS[fmt], canonical_payload_text.encode("ascii"),
                     hashlib.sha256).hexdigest()
 
 
@@ -306,14 +337,18 @@ def build_export(payload):
 
 
 def open_export(doc):
-    """Check an import document's marker and signature; return its payload."""
+    """Check an import document's marker and signature.
+
+    Returns (format, payload); the format is EXPORT_FORMAT (this service) or
+    STAGE1_EXPORT_FORMAT (the frozen stage-1 service), each with its own key."""
     _object(doc, "body", ("format", "mac", "payload"))
-    if doc["format"] != EXPORT_FORMAT:
+    fmt = doc["format"]
+    if type(fmt) is not str or fmt not in _EXPORT_KEYS:
         raise ValidationError("not a document exported by this service")
     mac = doc["mac"]
     if type(mac) is not str or type(doc["payload"]) is not dict:
         raise ValidationError("not a document exported by this service")
-    expected = sign_payload(canonical(doc["payload"]))
+    expected = sign_payload(canonical(doc["payload"]), fmt)
     if not hmac.compare_digest(mac, expected):
         raise ValidationError("document signature does not match its content")
-    return doc["payload"]
+    return fmt, doc["payload"]

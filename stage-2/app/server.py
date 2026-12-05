@@ -1,13 +1,16 @@
-"""HTTP service for Dispatch stage 1.
+"""HTTP service for Dispatch stage 2.
 
 App.handle(method, path_with_query, headers, body_bytes) -> (status, headers, body)
 is the whole request pipeline; the socket server below only moves bytes. Build an
 App with data_dir=None for an in-process instance without persistence.
 
 Every request that reads or changes state runs under one lock, in the order §4
-fixes: token, permission, path ids, body, repeated key (§10), stale_time and
-state (both decided by the engine). A response produced after the repeated-key
+fixes: token, permission, path ids, body or query, repeated key (§10), stale_time
+and state (both decided by the engine). A response produced after the repeated-key
 check is journalled (fdatasync) before it is returned, so it survives kill -9.
+
+GET /console serves the operations page (console.html) without a token; the page
+reads the day through the API with the token typed into it.
 """
 
 import json
@@ -27,6 +30,19 @@ from .store import Store
 JSON_HEADERS = {"Content-Type": "application/json"}
 SNAPSHOT_EVERY = 250          # successful mutations between engine snapshots
 MAX_BODY = 512 * 1024 * 1024  # import documents of a full day are tens of MB
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "console.html"), "rb") as _f:
+    CONSOLE_PAGE = _f.read()
+CONSOLE_HEADERS = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    # The page is self-contained: inline style and script, API calls to this host only.
+    "Content-Security-Policy": ("default-src 'none'; style-src 'unsafe-inline'; "
+                                "script-src 'unsafe-inline'; connect-src 'self'; "
+                                "img-src data:; base-uri 'none'; form-action 'none'; "
+                                "frame-ancestors 'none'"),
+}
 
 
 def _response(status, obj):
@@ -61,6 +77,8 @@ def _route(path):
         if n == 2:
             return "order", ("GET",), parts[1]
     elif head == "couriers":
+        if n == 1:
+            return "couriers", ("GET",), None
         if n == 2:
             return "courier", ("GET",), parts[1]
         if n == 3 and parts[2] == "reports":
@@ -84,7 +102,7 @@ def _allowed(route, method, caller, path_id):
         return kind == "ops" or (kind == "courier" and ident == path_id)
     if route == "reports":
         return kind == "courier" and ident == path_id
-    return kind == "ops"  # ticks, ledger, summary
+    return kind == "ops"  # couriers, ticks, ledger, summary
 
 
 class App:
@@ -93,6 +111,11 @@ class App:
         self.ready = False
         self.store = Store(data_dir) if data_dir else None
         self.replay_mismatches = 0
+        # Export cache: `version` changes with every change of the exported state
+        # (seed, engine, idempotency records); an export at an unchanged version
+        # returns the bytes already built.
+        self.version = 0
+        self._export_cache = None  # (version, document bytes)
         self._set_state(None, None, {})
         if recover:
             self.recover()
@@ -107,6 +130,11 @@ class App:
         self.restaurant_ids = frozenset(
             r["restaurant_id"] for r in seed["restaurants"]) if seed else frozenset()
         self.since_snapshot = 0
+        self._changed()
+
+    def _changed(self):
+        self.version += 1
+        self._export_cache = None
 
     def recover(self):
         with self.lock:
@@ -197,6 +225,10 @@ class App:
             if not self.ready:
                 return _error(503, "unavailable", "recovering")
             return _response(200, {"status": "ok"})
+        if path == "/console":
+            if method != "GET":
+                return _error(405, "method_not_allowed", "use GET")
+            return 200, CONSOLE_HEADERS, CONSOLE_PAGE
         if not self.ready:
             return _error(503, "unavailable", "recovering")
         if path == "/_test/reset":
@@ -236,15 +268,32 @@ class App:
     def _read(self, route, caller, path_id, query):
         eng = self.engine
         if route == "order":
+            # Order of checks (I4): path id (unknown, or another customer's: 404),
+            # then as_of (422), then an order placed after as_of (404).
             owner = eng.order_owner(path_id)
             if owner is None or (caller[0] == "customer" and owner != caller[1]):
                 return _error(404, "not_found", "no such order")
-            return _response(200, eng.get_order(path_id))
+            as_of = C.validate_as_of(
+                C.parse_query_single(query, ("as_of",)).get("as_of"), eng.max_at)
+            if as_of is None:
+                return _response(200, eng.get_order(path_id))
+            order = eng.get_order(path_id, as_of=as_of)
+            if order is None:
+                return _error(404, "not_found", "no such order at as_of %d" % as_of)
+            return _response(200, order)
+        if route == "summary":
+            as_of = C.validate_as_of(
+                C.parse_query_single(query, ("as_of",)).get("as_of"), eng.max_at)
+            if as_of is None:
+                return _response(200, eng.summary())
+            return _response(200, eng.summary(as_of=as_of))
         if route == "courier":
             courier = eng.get_courier(path_id)
             if courier is None:
                 return _error(404, "not_found", "no such courier")
             return _response(200, courier)
+        if route == "couriers":
+            return _response(200, eng.list_couriers())
         if route == "orders":
             q = C.parse_query_single(query, ("status", "limit", "after"))
             status = C.validate_status(q.get("status"))
@@ -260,7 +309,7 @@ class App:
             if res is None:
                 raise ValidationError("after is not an order in the ledger")
             return _response(200, res)
-        return _response(200, eng.summary())  # summary
+        raise AssertionError("unrouted read %r" % route)
 
     # ------------------------------------------------------- mutations ----
 
@@ -291,6 +340,9 @@ class App:
             return _error(409, "idempotency_key_reuse",
                           "this Idempotency-Key was used with a different request")
 
+        # From here on the request is recorded (or the state is reloaded on failure):
+        # either way the exported state changes.
+        self._changed()
         args_text = json.dumps(args, separators=(",", ":"), ensure_ascii=True)
         try:
             status, resp = self._apply(self.engine, op, json.loads(args_text))
@@ -337,16 +389,25 @@ class App:
 
     def _export(self):
         with self.lock:
+            cached = self._export_cache
+            if cached is not None and cached[0] == self.version:
+                return 200, JSON_HEADERS, cached[1]
             payload = self._payload()
             try:
                 doc = C.build_export(payload)
             except TypeError:  # e.g. non-string keys: normalise through JSON once
                 doc = C.build_export(json.loads(json.dumps(payload)))
+            self._export_cache = (self.version, doc)
         return 200, JSON_HEADERS, doc
 
     def _import(self, body):
+        """Import a document exported by this service or by the frozen stage-1
+        service. A stage-1 engine state is converted by the engine (from_state
+        accepts version 1); idempotency records are kept byte-exact, so a stage-1
+        response repeats exactly as it was. The durable base holds the converted
+        state, so recovery never converts again."""
         try:
-            payload = C.open_export(C.parse_json(body))
+            _fmt, payload = C.open_export(C.parse_json(body))
             seed, engine_state, idem = _check_payload(payload)
         except ValidationError as exc:
             return _error(422, "validation_failed", str(exc))
@@ -356,7 +417,12 @@ class App:
                 engine = Engine.from_state(json.loads(json.dumps(engine_state)))
             except Exception as exc:
                 return _error(422, "validation_failed", "engine state rejected: %s" % exc)
-        base = C.canonical(payload).encode("ascii")
+        base = C.canonical({
+            "seed": seed,
+            "engine": engine.to_state() if engine is not None else None,
+            "idem": [[scope, key, rec[0], rec[1], rec[2], rec[3].decode("utf-8")]
+                     for (scope, key), rec in idem.items()],
+        }).encode("ascii")
         with self.lock:
             if self.store is not None:
                 self.store.begin_epoch(base)
@@ -409,7 +475,7 @@ def handle(method, path_with_query, headers, body_bytes):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
-    server_version = "dispatch/1"
+    server_version = "dispatch/2"
     sys_version = ""
     timeout = 600
 

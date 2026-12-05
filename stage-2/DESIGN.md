@@ -1,8 +1,27 @@
-# Dispatch stage 1 — service design notes
+# Dispatch stage 2 — service design notes
 
-The service is split in two: a deterministic engine (`app/engine.py`, `app/policy.py`:
-order and courier rules, dispatch policy, money, summary) and the HTTP service around it
-(`app/server.py`, `app/contract.py`, `app/store.py`). This note covers the HTTP service.
+The service is split in two: a deterministic engine (`app/engine.py`, `app/policy.py`,
+`app/rules.py`: orders, couriers with capacity and routes, the dispatch policy, shared
+travel pay, the summary and reading the past) and the HTTP service around it
+(`app/server.py`, `app/contract.py`, `app/store.py`, `app/console.html`). This note covers
+the HTTP service; stage 2 changes it in the places listed first. The engine and the policy
+— shared travel pay, the reading of the starting policy, the upgrade's placement of
+stage-1 orders, skipped impossible plans — are described in [`ENGINE.md`](ENGINE.md).
+
+## What stage 2 changed in the HTTP service
+
+- `GET /couriers` (ops only) returns the engine's `{"couriers": [...]}` in `courier_id`
+  order. The courier record now carries `capacity`, `order_ids` and `route`.
+- `routes` arrives next to `dispatches` in the bodies the engine produces for orders,
+  reports and ticks; the server passes the bodies through unchanged.
+- `as_of` on `GET /orders/{id}` and `GET /summary`. Checks, in order: token (401),
+  permission (403), the path id — unknown, or another customer's order — (404), then
+  `as_of` (422 unless a decimal integer from 0 to the highest accepted `at`; a repeated
+  `as_of` is 422 too), then an order placed after `as_of` (404, also for its owner).
+- The reset body accepts an optional courier `capacity` (an integer 1..4; bool and float
+  are not integers). The clean seed always carries it, 1 when absent.
+- The export is cached (see State transfer) and the import also accepts stage-1 exports.
+- `GET /console` serves the operations page (see Console).
 
 ## Request pipeline
 
@@ -61,18 +80,63 @@ being deterministic; each replayed response is compared with the journalled one 
 mismatch is logged. A torn last line (process killed mid-write, never acknowledged) is
 truncated. The server listens immediately and answers `503` until recovery is done.
 
-Measured over HTTP (container limited to 2 CPUs, 3 GiB) with a synthetic full day of the
-reference policy (300 restaurants, 200 couriers, 5000 orders, ~12k requests, one request
-at a time): p50 1.7 ms, max 23 ms per request; kill -9 restart to healthy 0.6 s; export
-5 MB in ~50 ms; import ~0.2 s.
+Stage-1 measurement, over HTTP (container limited to 2 CPUs, 3 GiB), a synthetic full day
+of the stage-1 reference policy (300 restaurants, 200 couriers, 5000 orders, ~12k
+requests, one at a time): p50 1.7 ms, max 23 ms per request; kill -9 restart to healthy
+0.6 s; export 5 MB in ~50 ms; import ~0.2 s. Stage-2 figures: see the stage-2 evidence.
 
 ## State transfer
 
 `GET /_test/export` returns `{"format", "mac", "payload"}`. The payload holds the reset
-seed (restaurants, couriers, customers, tokens), the engine state (`Engine.to_state()`:
-orders, couriers, ledger, highest accepted `at`, policy queues) and the idempotency
-records. `mac` is HMAC-SHA256 under a constant service key over the canonical JSON of the
-payload (sorted keys, compact), so the document survives a client's JSON round trip.
+seed (restaurants, couriers with capacity, customers, tokens), the engine state
+(`Engine.to_state()`, version 2: orders, couriers with routes, ledger, highest accepted
+`at`, the policy's plans) and the idempotency records. `mac` is HMAC-SHA256 under a
+constant key over the canonical JSON of the payload (sorted keys, compact), so the
+document survives a client's JSON round trip. The stage-2 marker is
+`dispatch-state-export/stage-2/v1` with its own key.
+
+**Export cache.** In stage 1 every export rebuilt the document under the global lock, so
+10 exports in flight on a 5,000-order day queued behind each other (Reviwer measured up to
+0.999 s). Now `App.version` rises on every change of the exported state — reset, import,
+recovery, the reload after a failed mutation, and every mutation that passes the
+repeated-key check (a stored refusal is a new idempotency record) — and the export bytes
+are kept with the version they were built at. An export at an unchanged version returns
+those bytes; only the first export after a change builds the document. Reads, repeats of
+a stored response and requests refused before the repeated-key check (401, 403, 404, 405,
+422, `idempotency_key_reuse`) change nothing and keep the cache.
+`test_export_follows_every_change` checks after every kind of change that the export
+equals a fresh build and that a separate service importing it shows the same day.
+
+**Upgrade from stage 1.** `POST /_test/import` also accepts a document exported by the
+frozen stage-1 service: its marker `dispatch-state-export/stage-1/v1` checked under the
+stage-1 key (a document is only accepted under its own marker's key). The engine converts
+the version-1 engine state (`Engine.from_state`): every courier gets capacity 1, a route
+from its stage-1 status, and is on its way from where and when stage 1 sent it; stage-1
+policy queues become planned orders, and no accepted undispatched order is dropped
+(`ENGINE.md`). The idempotency records are kept byte-exact, so a
+stage-1 response repeats exactly as it was, without `routes`; they keep stage-1's
+comparison (the raw path and the SHA-256 of the canonical body, computed the same way in
+both stages), so a stage-1 key with another body or path is `409 idempotency_key_reuse`. The new epoch's base holds
+the converted state, so recovery never converts again, and the next export is in the
+stage-2 format. `test_upgrade_from_a_stage1_export` produces a real stage-1 export by
+running `../stage-1` in a subprocess, imports it, repeats every stage-1 response, plays
+the rest of the day in stage 2, then exports, re-imports and restarts.
+
 `POST /_test/import` checks the marker, the signature and the structure, rebuilds the
 engine with `Engine.from_state`, and only then replaces the state (as a new epoch); any
 failure is `422 validation_failed` and changes nothing.
+
+## Console
+
+`GET /console` returns one self-contained HTML page (`app/console.html`, read once at
+start) without a token: inline CSS and JavaScript, a `Content-Security-Policy` of
+`default-src 'none'` that allows only inline style and script and `connect-src 'self'`, so
+it loads nothing from any other host. The page renders on the client: **Open** reads
+`/summary`, `/couriers` and `/orders?limit=50[&status=…]` with the typed token as a bearer
+token, together. A 401 or 403 on any of them shows `console-error` and removes every part
+of the day; nothing of the day exists in the page before the first successful Open.
+**Refresh** and the status filter read again with the token in the field and the chosen
+filter; only the latest read may render. Summary values are printed as plain decimal
+integers, a load as `held/capacity`, a route as `pickup o4 > dropoff o4`. On screens
+narrower than 640 px the tables become compact cards. `tests/test_console.py` drives the
+page in Chromium (Playwright) against the API's own answers.

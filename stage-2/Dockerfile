@@ -1,4 +1,4 @@
-# Dispatch stage 1: Python 3.12 standard library only, nothing to install.
+# Dispatch stage 2: Python 3.12 standard library only, nothing to install.
 FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

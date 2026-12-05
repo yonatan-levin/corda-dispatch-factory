@@ -1,4 +1,4 @@
-"""API tests for the Dispatch stage-1 service.
+"""API tests for the Dispatch stage-2 service.
 
 Two transports run the same tests:
   * in-process (default): app.server.App over a temporary data directory;
@@ -8,27 +8,37 @@ Two transports run the same tests:
     The restart test also needs DISPATCH_CONTAINER=<container name>; it sends
     SIGKILL with `docker kill` and `docker start`s the same container.
 
-Run: python -m pytest stage-1/tests/test_api.py
+The upgrade tests produce a real stage-1 export by running the frozen stage-1
+service (../stage-1/app, or DISPATCH_STAGE1_DIR) in a subprocess.
+
+Run: python -m pytest stage-2/tests/test_api.py
 """
 
+import heapq
 import http.client
 import itertools
 import json
 import os
+import random
+import re
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 STAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if STAGE_DIR not in sys.path:
     sys.path.insert(0, STAGE_DIR)
+STAGE1_DIR = os.environ.get("DISPATCH_STAGE1_DIR") or os.path.join(
+    os.path.dirname(STAGE_DIR), "stage-1")
 
 URL = os.environ.get("DISPATCH_URL")
 CONTAINER = os.environ.get("DISPATCH_CONTAINER")
+HEAVY = os.environ.get("DISPATCH_HEAVY") == "1"  # full-size day for the export burst
 
 SEED = {
     "restaurants": [
@@ -52,8 +62,29 @@ SEED = {
 }
 OPS = "tok-ops"
 U1, U2 = "tok-u1", "tok-u2"
-CTOK = {c["courier_id"]: c["token"] for c in SEED["couriers"]}
 ORDER = {"restaurant_id": "r1", "dropoff": {"x": 30, "y": 18}, "price": 8400, "at": 3605}
+
+# Stage 2: couriers with and without a capacity; courier ids whose string order
+# (k1 < k10 < k2 < k3) differs from both the seed order and the numeric order.
+SEED2 = {
+    "restaurants": [
+        {"restaurant_id": "r1", "location": {"x": 10, "y": 12}, "prep_seconds": 600},
+        {"restaurant_id": "r2", "location": {"x": 50, "y": 50}, "prep_seconds": 300},
+    ],
+    "couriers": [
+        {"courier_id": "k2", "location": {"x": 12, "y": 14}, "token": "tok-k2", "capacity": 2},
+        {"courier_id": "k10", "location": {"x": 60, "y": 60}, "token": "tok-k10", "capacity": 4},
+        {"courier_id": "k1", "location": {"x": 3, "y": 40}, "token": "tok-k1"},
+        {"courier_id": "k3", "location": {"x": 30, "y": 30}, "token": "tok-k3", "capacity": 3},
+    ],
+    "customers": [
+        {"customer_id": "u1", "token": "tok-u1"},
+        {"customer_id": "u2", "token": "tok-u2"},
+        {"customer_id": "u3", "token": "tok-u3"},
+    ],
+    "ops_token": "tok-ops",
+}
+CTOK = {c["courier_id"]: c["token"] for s in (SEED, SEED2) for c in s["couriers"]}
 
 _keys = itertools.count(1)
 
@@ -272,7 +303,8 @@ def test_courier_reads_own_record(svc):
     status, body = svc.get("/couriers/c1", token=CTOK["c1"])
     assert status == 200
     assert body == {"courier_id": "c1", "status": "idle", "location": {"x": 3, "y": 40},
-                    "order_id": None, "delivered_count": 0}
+                    "order_id": None, "delivered_count": 0, "capacity": 1,
+                    "order_ids": [], "route": []}
     assert svc.get("/couriers/c1") == (200, body)
 
 
@@ -390,6 +422,13 @@ def test_ledger_query_validation(svc, query):
     lambda s: s["couriers"][0].update(courier_id=""),
     lambda s: s["couriers"][0].update(extra=True),
     lambda s: s.update(couriers={}),
+    lambda s: s["couriers"][0].update(capacity=0),
+    lambda s: s["couriers"][0].update(capacity=5),
+    lambda s: s["couriers"][0].update(capacity="2"),
+    lambda s: s["couriers"][0].update(capacity=2.0),
+    lambda s: s["couriers"][0].update(capacity=2.5),
+    lambda s: s["couriers"][0].update(capacity=True),
+    lambda s: s["couriers"][0].update(capacity=None),
 ])
 def test_invalid_reset_changes_nothing(svc, mutate):
     status, body = svc.order()
@@ -742,3 +781,1047 @@ def test_fifty_concurrent_requests(svc):
     assert len(set(same)) == 1
     extra = 1 if same[0][0] == 201 else 0
     assert svc.get("/summary")[1]["accepted"] == len(accepted) + extra
+
+
+# =============================================================================
+# Stage 2: capacity and routes, GET /couriers, as_of, the stage-1 upgrade, the
+# export cache and the console page. These checks follow the stage-2 spec, not
+# the policy: whichever courier the policy chooses, every response must keep
+# the rules, and the money and the past must follow from what happened.
+# =============================================================================
+
+def dist(a, b):
+    return abs(a["x"] - b["x"]) + abs(a["y"] - b["y"])
+
+
+def expected_split(price, pay):
+    restaurant = price * 70 // 100
+    courier = min(600 + pay, price - restaurant)
+    return restaurant, courier, price - restaurant - courier
+
+
+def value_as_of(o, t):
+    """§9 value at time t of an order whose full current view is `o`."""
+    d = o["delivered_at"]
+    if d is not None and d <= t:
+        late = d - o["promised_by"]
+        if late <= 0:
+            return o["price"]
+        if late <= 1800:
+            return o["price"] * (1800 - late) // 1800
+        return -(o["price"] // 2)
+    if t > o["promised_by"] + 1800:
+        return -(o["price"] // 2)
+    return 0
+
+
+def order_as_of(o, t):
+    """The order as it stood at time t (Reading the past), or None if placed later."""
+    if o["placed_at"] > t:
+        return None
+    v = dict(o)
+    for f in ("dispatched_at", "picked_up_at", "delivered_at"):
+        if v[f] is not None and v[f] > t:
+            v[f] = None
+    if v["dispatched_at"] is None:
+        v["courier_id"] = None
+    v["status"] = ("delivered" if v["delivered_at"] is not None else
+                   "picked_up" if v["picked_up_at"] is not None else
+                   "dispatched" if v["dispatched_at"] is not None else "placed")
+    return v
+
+
+def summary_as_of(orders, ledger_by_id, t):
+    placed = [o for o in orders if o["placed_at"] <= t]
+    done = [o for o in placed if o["delivered_at"] is not None and o["delivered_at"] <= t]
+    return {"at": t, "accepted": len(placed), "delivered": len(done),
+            "value": sum(value_as_of(o, t) for o in placed),
+            "restaurant_total": sum(ledger_by_id[o["order_id"]]["restaurant"] for o in done),
+            "courier_total": sum(ledger_by_id[o["order_id"]]["courier"] for o in done),
+            "platform_total": sum(ledger_by_id[o["order_id"]]["platform"] for o in done)}
+
+
+def q(s):
+    return urllib.parse.quote(s, safe="")
+
+
+def all_pages(svc, path, field):
+    out, after = [], None
+    while True:
+        status, page = svc.get(path + "?limit=200" + ("&after=" + q(after) if after else ""))
+        assert status == 200, page
+        out += page[field]
+        if not page["has_more"]:
+            return out
+        after = page[field][-1]["order_id"]
+
+
+def full_view(svc):
+    return {"summary": svc.get("/summary")[1], "couriers": svc.get("/couriers")[1],
+            "orders": all_pages(svc, "/orders", "orders"),
+            "ledger": all_pages(svc, "/ledger", "entries")}
+
+
+def export_doc(svc):
+    status, raw = svc.raw("GET", "/_test/export")
+    assert status == 200, raw[:200]
+    return raw
+
+
+class Fleet:
+    """The spec's model of the couriers and orders. Each 200/201 response is
+    applied to it (its dispatches, then its routes) and checked: dispatch room,
+    route validity, the next stop of a courier on its way, the rule-4 net, the
+    courier record of a report, and the shared travel pay of every delivery."""
+
+    def __init__(self, seed):
+        self.restaurant = {r["restaurant_id"]: r["location"] for r in seed["restaurants"]}
+        self.cap, self.loc, self.held, self.route, self.count = {}, {}, {}, {}, {}
+        for c in seed["couriers"]:
+            cid = c["courier_id"]
+            self.cap[cid] = c.get("capacity", 1)
+            self.loc[cid] = dict(c["location"])
+            self.held[cid], self.route[cid], self.count[cid] = [], [], 0
+        self.orders = {}    # order_id -> the order's full view as it should be now
+        self.waiting = {}   # undispatched order_id -> promised_by
+        self.pay = {}       # order_id -> shared travel so far (agorot)
+        self.split = {}     # order_id -> (restaurant, courier, platform)
+        self.ledger = []    # order_ids in delivery order
+        self.max_held = 0
+        self.shared_legs = 0
+
+    def adopt(self, svc):
+        """Take over the state of a service (after an import)."""
+        for c in svc.get("/couriers")[1]["couriers"]:
+            cid = c["courier_id"]
+            self.cap[cid], self.loc[cid] = c["capacity"], c["location"]
+            self.held[cid], self.route[cid] = list(c["order_ids"]), list(c["route"])
+            self.count[cid] = c["delivered_count"]
+        for o in all_pages(svc, "/orders", "orders"):
+            self.orders[o["order_id"]] = o
+            self.pay[o["order_id"]] = 0
+            if o["courier_id"] is None:
+                self.waiting[o["order_id"]] = o["promised_by"]
+        for e in all_pages(svc, "/ledger", "entries"):
+            self.ledger.append(e["order_id"])
+            self.split[e["order_id"]] = (e["restaurant"], e["courier"], e["platform"])
+        for cid in self.route:
+            self.check_route(cid, self.route[cid])
+
+    def stop_location(self, stop):
+        o = self.orders[stop["order_id"]]
+        return self.restaurant[o["restaurant_id"]] if stop["action"] == "pickup" else o["dropoff"]
+
+    def check_route(self, cid, stops):
+        assert type(stops) is list, stops
+        got = []
+        for s in stops:
+            assert type(s) is dict and set(s) == {"order_id", "action"}, s
+            assert s["action"] in ("pickup", "dropoff"), s
+            got.append((s["order_id"], s["action"]))
+        want = []
+        for oid in self.held[cid]:
+            if self.orders[oid]["picked_up_at"] is None:
+                want.append((oid, "pickup"))
+            want.append((oid, "dropoff"))
+        assert sorted(got) == sorted(want) and len(set(got)) == len(got), \
+            "courier %s: route %r is not the stops of %r" % (cid, stops, self.held[cid])
+        for oid in self.held[cid]:
+            if (oid, "pickup") in got:
+                assert got.index((oid, "pickup")) < got.index((oid, "dropoff")), (cid, stops)
+
+    def record(self, cid):
+        r = self.route[cid]
+        return {"courier_id": cid, "status": "to_" + r[0]["action"] if r else "idle",
+                "location": self.loc[cid], "order_id": r[0]["order_id"] if r else None,
+                "delivered_count": self.count[cid], "capacity": self.cap[cid],
+                "order_ids": list(self.held[cid]), "route": list(r)}
+
+    def verify(self, svc):
+        status, body = svc.get("/couriers")
+        assert status == 200, body
+        assert body == {"couriers": [self.record(cid) for cid in sorted(self.cap)]}
+
+    def apply(self, at, body, reporter=None):
+        """A 200/201 response: its dispatches, then its routes."""
+        # On its way: every courier with a route, except the reporter of this report.
+        next_stop = {cid: r[0] for cid, r in self.route.items() if r and cid != reporter}
+        touched = set() if reporter is None else {reporter}
+        named = set()
+        for d in body["dispatches"]:
+            assert type(d) is dict and set(d) == {"courier_id", "order_id"}, d
+            cid, oid = d["courier_id"], d["order_id"]
+            assert oid not in named, "order %s named twice in one response" % oid
+            named.add(oid)
+            o = self.orders[oid]
+            assert o["courier_id"] is None, "order %s dispatched twice" % oid
+            assert len(self.held[cid]) < self.cap[cid], "courier %s has no room for %s" % (cid, oid)
+            o.update(status="dispatched", courier_id=cid, dispatched_at=at)
+            del self.waiting[oid]
+            self.held[cid].append(oid)
+            self.route[cid] = self.route[cid] + [{"order_id": oid, "action": "pickup"},
+                                                 {"order_id": oid, "action": "dropoff"}]
+            self.max_held = max(self.max_held, len(self.held[cid]))
+            touched.add(cid)
+        seen = set()
+        for item in body["routes"]:
+            assert type(item) is dict and set(item) == {"courier_id", "stops"}, item
+            cid = item["courier_id"]
+            assert cid not in seen, "courier %s has two routes in one response" % cid
+            seen.add(cid)
+            self.check_route(cid, item["stops"])
+            if cid in next_stop:
+                assert item["stops"] and item["stops"][0] == next_stop[cid], \
+                    "courier %s, on its way to %r, got the route %r" % (cid, next_stop[cid], item["stops"])
+            self.route[cid] = list(item["stops"])
+            touched.add(cid)
+        for cid in touched:
+            self.check_route(cid, self.route[cid])
+        overdue = [oid for oid, p in self.waiting.items() if p < at]
+        if overdue:
+            idle = [cid for cid, h in self.held.items() if not h]
+            assert not idle, "rule 4 at %d: %r idle, %r undispatched past promised_by" % (
+                at, idle[:3], overdue[:3])
+
+    def place(self, at, body):
+        assert set(body) == {"order", "dispatches", "routes"}, sorted(body)
+        shown = body["order"]
+        oid = shown["order_id"]
+        assert oid not in self.orders
+        assert shown["placed_at"] == at and shown["picked_up_at"] is None
+        self.orders[oid] = dict(shown, status="placed", courier_id=None, dispatched_at=None)
+        self.waiting[oid] = shown["promised_by"]
+        self.pay[oid] = 0
+        self.apply(at, body)
+        assert shown == self.orders[oid], (shown, self.orders[oid])
+
+    def report(self, cid, stop, at, body):
+        assert set(body) == {"courier", "dispatches", "routes"}, sorted(body)
+        assert self.route[cid] and self.route[cid][0] == stop, (cid, stop, self.route[cid])
+        here = self.stop_location(stop)
+        blocks = dist(self.loc[cid], here)
+        aboard = [x for x in self.held[cid] if self.orders[x]["picked_up_at"] is not None]
+        for x in aboard:
+            self.pay[x] += 10 * blocks // len(aboard)
+        if len(aboard) > 1 and blocks:
+            self.shared_legs += 1
+        self.loc[cid] = dict(here)
+        self.route[cid] = self.route[cid][1:]
+        oid = stop["order_id"]
+        o = self.orders[oid]
+        if stop["action"] == "pickup":
+            o.update(status="picked_up", picked_up_at=at)
+        else:
+            o.update(status="delivered", delivered_at=at)
+            self.held[cid].remove(oid)
+            self.count[cid] += 1
+            self.ledger.append(oid)
+            self.split[oid] = expected_split(o["price"], self.pay[oid])
+        self.apply(at, body, reporter=cid)
+        assert body["courier"] == self.record(cid)
+
+
+class Sim:
+    """Customers' orders, ops ticks and the courier apps of the stage-2 spec
+    ("What the courier apps do"), played in time order against a service."""
+
+    def __init__(self, svc, fleet, tokens, plan=(), ticks=(), verify_every=1, on_response=None):
+        self.svc, self.fleet, self.tokens = svc, fleet, tokens
+        self.heap, self.n = [], itertools.count()
+        self.pending = {}   # courier_id -> the stop it is on its way to
+        self.verify_every, self.on_response = verify_every, on_response
+        self.responses = self.refused = 0
+        self.now = 0
+        for at, token, body in plan:
+            self.push(at, 1, ("order", token, body))
+        for at in ticks:
+            self.push(at, 2, ("tick",))
+
+    def push(self, at, prio, ev):
+        heapq.heappush(self.heap, (at, prio, next(self.n), ev))
+
+    def leave(self, cid, at):
+        """The courier leaves at `at` for the first stop of its route."""
+        stop = self.fleet.route[cid][0]
+        t = at + 20 * dist(self.fleet.loc[cid], self.fleet.stop_location(stop))
+        if stop["action"] == "pickup":
+            t = max(t, self.fleet.orders[stop["order_id"]]["ready_at"])
+        self.pending[cid] = stop
+        self.push(t, 0, ("report", cid, stop))
+
+    def run(self, until=None):
+        while self.heap and (until is None or self.heap[0][0] <= until):
+            at, _, _, ev = heapq.heappop(self.heap)
+            self.now = at
+            if ev[0] == "order":
+                status, body = self.svc.post("/orders", dict(ev[2], at=at), ev[1])
+                if status == 409 and err(body) == "no_capacity":
+                    self.refused += 1
+                    continue
+                assert status == 201, body
+                self.fleet.place(at, body)
+            elif ev[0] == "tick":
+                status, body = self.svc.post("/ticks", {"at": at}, OPS)
+                assert status == 200, body
+                assert set(body) == {"dispatches", "routes"}, sorted(body)
+                self.fleet.apply(at, body)
+            else:
+                cid, stop = ev[1], ev[2]
+                event = "picked_up" if stop["action"] == "pickup" else "delivered"
+                status, body = self.svc.post("/couriers/%s/reports" % cid,
+                                             {"event": event, "order_id": stop["order_id"],
+                                              "at": at}, self.tokens[cid])
+                assert status == 200, (cid, stop, at, body)
+                del self.pending[cid]
+                self.fleet.report(cid, stop, at, body)
+            for cid, r in self.fleet.route.items():
+                if r and cid not in self.pending:
+                    self.leave(cid, at)
+            self.responses += 1
+            if self.verify_every and self.responses % self.verify_every == 0:
+                self.fleet.verify(self.svc)
+            if self.on_response is not None:
+                self.on_response(at)
+
+
+def make_day(seed_no, restaurants, couriers, customers, orders, span, area=100, caps=(1, 4)):
+    """A synthetic day: (seed, plan of (at, customer token, order body), courier tokens)."""
+    rng = random.Random(seed_no)
+
+    def loc():
+        return {"x": rng.randrange(area), "y": rng.randrange(area)}
+
+    rs = [{"restaurant_id": "r%03d" % i, "location": loc(),
+           "prep_seconds": rng.randrange(300, 1201, 60)} for i in range(restaurants)]
+    cs = []
+    for i in range(couriers):
+        c = {"courier_id": "c%03d" % i, "location": loc(), "token": "tok-c%03d" % i}
+        cap = rng.randint(*caps)
+        if cap > 1 or rng.random() < 0.5:   # some capacity-1 couriers leave it out
+            c["capacity"] = cap
+        cs.append(c)
+    us = [{"customer_id": "u%03d" % i, "token": "tok-u%03d" % i} for i in range(customers)]
+    plan = []
+    for _ in range(orders):
+        r = rng.choice(rs)
+        drop = {k: min(399, max(0, r["location"][k] + rng.randint(-25, 25))) for k in ("x", "y")}
+        plan.append((rng.randrange(span), rng.choice(us)["token"],
+                     {"restaurant_id": r["restaurant_id"], "dropoff": drop,
+                      "price": rng.randrange(2000, 20001)}))
+    plan.sort(key=lambda p: p[0])
+    seed = {"restaurants": rs, "couriers": cs, "customers": us, "ops_token": OPS}
+    return seed, plan, {c["courier_id"]: c["token"] for c in cs}
+
+
+def check_day(svc, fleet, samples=20):
+    """Orders, ledger, summary and reading the past, against the model."""
+    orders = all_pages(svc, "/orders", "orders")
+    assert {o["order_id"]: o for o in orders} == fleet.orders
+    ledger = all_pages(svc, "/ledger", "entries")
+    assert [e["order_id"] for e in ledger] == fleet.ledger
+    by_id = {}
+    for e in ledger:
+        o = fleet.orders[e["order_id"]]
+        r, c, p = fleet.split[o["order_id"]]
+        assert e == {"order_id": o["order_id"], "courier_id": o["courier_id"],
+                     "restaurant_id": o["restaurant_id"], "price": o["price"],
+                     "restaurant": r, "courier": c, "platform": p}
+        by_id[o["order_id"]] = e
+    status, summary = svc.get("/summary")
+    t_max = summary["at"]
+    assert summary == summary_as_of(orders, by_id, t_max)
+    picks = orders[::max(1, len(orders) // samples)]
+    times = {0, t_max}
+    for o in picks:
+        for f in ("placed_at", "dispatched_at", "picked_up_at", "delivered_at"):
+            if o[f] is not None:
+                times.update((o[f] - 1, o[f], o[f] + 1))
+        times.update((o["promised_by"] + 1800, o["promised_by"] + 1801))
+    times = sorted(t for t in times if 0 <= t <= t_max)
+    for t in times[::max(1, len(times) // 60)] + [t_max]:
+        assert svc.get("/summary?as_of=%d" % t) == (200, summary_as_of(orders, by_id, t)), t
+    for i, o in enumerate(picks):
+        token = "tok-" + o["customer_id"] if i % 2 else OPS
+        end = o["delivered_at"] if o["delivered_at"] is not None else t_max
+        for t in (x for x in times if o["placed_at"] - 1 <= x <= end + 1):
+            want = order_as_of(o, t)
+            status, body = svc.get("/orders/%s?as_of=%d" % (q(o["order_id"]), t), token=token)
+            if want is None:
+                assert (status, err(body)) == (404, "not_found"), (o["order_id"], t)
+            else:
+                assert (status, body) == (200, want), (o["order_id"], t)
+    return summary
+
+
+# ------------------------------------------------------------ GET /couriers ----
+
+def test_couriers_list_is_ops_only_in_courier_id_order(svc):
+    svc.reset(SEED2)
+    status, body = svc.get("/couriers")
+    assert status == 200 and set(body) == {"couriers"}
+    assert [c["courier_id"] for c in body["couriers"]] == ["k1", "k10", "k2", "k3"]
+    seeded = {c["courier_id"]: c for c in SEED2["couriers"]}
+    for c in body["couriers"]:
+        s = seeded[c["courier_id"]]
+        assert c == {"courier_id": s["courier_id"], "status": "idle", "location": s["location"],
+                     "order_id": None, "delivered_count": 0, "capacity": s.get("capacity", 1),
+                     "order_ids": [], "route": []}
+        assert svc.get("/couriers/" + s["courier_id"]) == (200, c)
+        assert svc.get("/couriers/" + s["courier_id"], token=s["token"]) == (200, c)
+    for tok in (U1, CTOK["k1"]):
+        status, out = svc.get("/couriers", token=tok)
+        assert (status, err(out)) == (403, "forbidden")
+    for tok in ("nope", None):
+        status, out = svc.get("/couriers", token=tok)
+        assert (status, err(out)) == (401, "unauthenticated")
+    status, out = svc.post("/couriers", {"at": 1}, OPS)
+    assert (status, err(out)) == (405, "method_not_allowed")
+    svc.reset({"restaurants": [], "couriers": [], "customers": [], "ops_token": OPS})
+    assert svc.get("/couriers") == (200, {"couriers": []})
+
+
+def test_responses_carry_routes(svc):
+    svc.reset(SEED2)
+    fleet = Fleet(SEED2)
+    status, body = svc.order(at=100)
+    assert status == 201, body
+    fleet.place(100, body)
+    status, body = svc.tick(160)
+    assert status == 200, body
+    fleet.apply(160, body)
+    fleet.verify(svc)
+    status, body = svc.tick(100)
+    assert (status, set(body)) == (409, {"error"})
+
+
+# ------------------------------------------------- capacity, routes, reports ----
+
+SEED_SHARE = {
+    "restaurants": [{"restaurant_id": "r1", "location": {"x": 10, "y": 12}, "prep_seconds": 600}],
+    "couriers": [{"courier_id": "k3", "location": {"x": 10, "y": 12}, "token": "tok-k3",
+                  "capacity": 3}],
+    "customers": [{"customer_id": "u1", "token": "tok-u1"}, {"customer_id": "u2", "token": "tok-u2"},
+                  {"customer_id": "u3", "token": "tok-u3"}],
+    "ops_token": "tok-ops",
+}
+
+
+def test_one_courier_carries_several_orders_and_shares_its_travel(svc):
+    svc.reset(SEED_SHARE)
+    fleet = Fleet(SEED_SHARE)
+    oids = []
+    for tok, drop in ((U1, {"x": 13, "y": 12}), (U2, {"x": 14, "y": 19}), ("tok-u3", {"x": 5, "y": 4})):
+        status, body = svc.order(at=0, token=tok, dropoff=drop)
+        assert status == 201, body
+        fleet.place(0, body)          # checks the next stop of the courier on its way
+        oids.append(body["order"]["order_id"])
+    fleet.verify(svc)
+    rec = fleet.record("k3")
+    assert sorted(rec["order_ids"]) == sorted(oids), rec   # scenario: all three held at once
+    assert len(rec["route"]) == 6
+    first = rec["route"][0]
+    assert first["action"] == "pickup"
+    # Refusals on routes, in order: wrong_order, wrong_state, not_ready. None changes anything.
+    for oid, ev in (("zzz", "delivered"), ("zzz", "picked_up")):
+        assert err(svc.report("k3", ev, oid, 0)[1]) == "wrong_order"
+    for s in rec["route"][1:]:     # held, but not the first stop: wrong_state, even before ready_at
+        ev = "picked_up" if s["action"] == "pickup" else "delivered"
+        status, body = svc.report("k3", ev, s["order_id"], 0)
+        assert (status, err(body)) == (409, "wrong_state"), s
+    status, body = svc.report("k3", "delivered", first["order_id"], 0)
+    assert (status, err(body)) == (409, "wrong_state")
+    status, body = svc.report("k3", "picked_up", first["order_id"], 599)
+    assert (status, err(body)) == (409, "not_ready")
+    fleet.verify(svc)
+    sim = Sim(svc, fleet, {"k3": "tok-k3"})
+    sim.leave("k3", 0)
+    sim.run()
+    fleet.verify(svc)
+    assert fleet.record("k3")["status"] == "idle" and fleet.count["k3"] == 3
+    assert fleet.shared_legs >= 1   # scenario: some leg was travelled with orders sharing it
+    check_day(svc, fleet)
+
+
+def test_a_courier_cannot_report_another_couriers_order(svc):
+    svc.reset(SEED2)
+    fleet = Fleet(SEED2)
+    status, body = svc.order(at=100)
+    assert status == 201, body
+    fleet.place(100, body)
+    oid = body["order"]["order_id"]
+    status, body = svc.tick(100)
+    fleet.apply(100, body)
+    holder = fleet.orders[oid]["courier_id"]
+    assert holder is not None
+    for cid in ("k1", "k10", "k2", "k3"):
+        if cid != holder:
+            status, out = svc.report(cid, "picked_up", oid, 2000)
+            assert (status, err(out)) == (409, "wrong_order")
+    fleet.verify(svc)
+
+
+# ----------------------------------------------------------------- as_of ----
+
+SEED_ONE = {
+    "restaurants": [{"restaurant_id": "r1", "location": {"x": 10, "y": 12}, "prep_seconds": 600}],
+    "couriers": [{"courier_id": "c1", "location": {"x": 3, "y": 40}, "token": "tok-c1"}],
+    "customers": [{"customer_id": "u1", "token": "tok-u1"}, {"customer_id": "u2", "token": "tok-u2"}],
+    "ops_token": "tok-ops",
+}
+
+
+def test_as_of_boundaries(svc):
+    svc.reset(SEED_ONE)
+    a, cid = place_dispatched(svc, 100)          # ready 700, promised_by 2120
+    assert cid == "c1"
+    # c1 leaves (3,40) at 100: 35 blocks to r1, at 800; 26 blocks to the drop-off, at 1320
+    assert svc.report("c1", "picked_up", a, 800)[0] == 200
+    assert svc.report("c1", "delivered", a, 1320)[0] == 200
+    assert svc.tick(1400)[0] == 200
+    status, body = svc.order(at=1400, token=U2, price=5001)   # ready 2000, promised_by 3420
+    assert status == 201, body
+    b = body["order"]["order_id"]
+    if body["order"]["courier_id"] is None:
+        assert svc.tick(1400)[0] == 200
+    assert svc.tick(5220)[0] == 200
+    assert svc.tick(5221)[0] == 200
+
+    def order(oid, t, token=OPS):
+        return svc.get("/orders/%s?as_of=%d" % (oid, t), token=token)
+
+    for tok in (OPS, U1):
+        status, out = order(a, 99, tok)
+        assert (status, err(out)) == (404, "not_found")
+    for t, status_, disp, pick, deliv in ((100, "dispatched", 100, None, None),
+                                         (799, "dispatched", 100, None, None),
+                                         (800, "picked_up", 100, 800, None),
+                                         (1319, "picked_up", 100, 800, None),
+                                         (1320, "delivered", 100, 800, 1320),
+                                         (5221, "delivered", 100, 800, 1320)):
+        for tok in (OPS, U1):
+            status, o = order(a, t, tok)
+            assert status == 200, o
+            assert (o["status"], o["courier_id"], o["dispatched_at"], o["picked_up_at"],
+                    o["delivered_at"], o["placed_at"]) == (status_, "c1", disp, pick, deliv, 100), t
+    assert order(b, 1399)[0] == 404
+    assert order(b, 1399, U2)[0] == 404
+    status, o = order(b, 1400, U2)
+    assert (status, o["status"], o["courier_id"]) == (200, "dispatched", "c1")
+
+    def summary(t):
+        status, s = svc.get("/summary?as_of=%d" % t)
+        assert status == 200, s
+        return s
+
+    zero = {"restaurant_total": 0, "courier_total": 0, "platform_total": 0}
+    assert summary(0) == dict(zero, at=0, accepted=0, delivered=0, value=0)
+    assert summary(99) == dict(zero, at=99, accepted=0, delivered=0, value=0)
+    assert summary(100) == dict(zero, at=100, accepted=1, delivered=0, value=0)
+    assert summary(1319) == dict(zero, at=1319, accepted=1, delivered=0, value=0)
+    paid = {"restaurant_total": 5880, "courier_total": 860, "platform_total": 1660}
+    assert summary(1320) == dict(paid, at=1320, accepted=1, delivered=1, value=8400)
+    assert summary(1400) == dict(paid, at=1400, accepted=2, delivered=1, value=8400)
+    # b is undelivered: no penalty at promised_by + 1800, the penalty one second later
+    assert summary(5220) == dict(paid, at=5220, accepted=2, delivered=1, value=8400)
+    assert summary(5221) == dict(paid, at=5221, accepted=2, delivered=1, value=8400 - 2500)
+    assert svc.get("/summary")[1] == summary(5221)
+    status, out = svc.get("/summary?as_of=5222")
+    assert (status, err(out)) == (422, "validation_failed")
+
+
+def test_as_of_check_order(svc):
+    oid, cid = place_dispatched(svc, 100)
+    max_at = svc.get("/summary")[1]["at"]
+    assert max_at == 100
+    for raw in ("", "-1", "abc", "1.5", "1e2", "+5", " 5", "5 ", "5_0", "0x10", "101",
+                "99999999999999999999", "١٠", "５"):
+        a = "as_of=" + q(raw)
+        for tok in (OPS, U1):
+            status, out = svc.get("/orders/%s?%s" % (oid, a), token=tok)
+            assert (status, err(out)) == (422, "validation_failed"), (raw, tok)
+        status, out = svc.get("/summary?" + a)
+        assert (status, err(out)) == (422, "validation_failed"), raw
+    status, out = svc.get("/summary?as_of=1&as_of=1")
+    assert (status, err(out)) == (422, "validation_failed")
+    # the token, then permission, then the path id, then as_of
+    assert err(svc.get("/orders/%s?as_of=x" % oid, token="nope")[1]) == "unauthenticated"
+    assert err(svc.get("/summary?as_of=x", token="nope")[1]) == "unauthenticated"
+    assert err(svc.get("/orders/%s?as_of=x" % oid, token=CTOK["c1"])[1]) == "forbidden"
+    for tok in (U1, CTOK["c1"]):
+        assert err(svc.get("/summary?as_of=x", token=tok)[1]) == "forbidden"
+    for tok in (OPS, U1):
+        assert err(svc.get("/orders/zzz?as_of=x", token=tok)[1]) == "not_found"
+    assert err(svc.get("/orders/%s?as_of=x" % oid, token=U2)[1]) == "not_found"
+    # valid: 0 and the highest accepted at
+    assert err(svc.get("/orders/%s?as_of=0" % oid)[1]) == "not_found"   # placed later
+    assert svc.get("/orders/%s?as_of=100" % oid) == svc.get("/orders/" + oid)
+    assert svc.get("/summary?as_of=100") == svc.get("/summary")
+
+
+# ------------------------------------------------------------- whole days ----
+
+def test_stage2_day_keeps_every_rule(svc):
+    seed, plan, tokens = make_day(7, restaurants=8, couriers=6, customers=5, orders=120,
+                                  span=3 * 3600, area=60)
+    svc.reset(seed)
+    fleet = Fleet(seed)
+    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 4 * 3600, 60))
+    sim.run()
+    assert fleet.max_held >= 2      # scenario: the day carried several orders at once
+    check_day(svc, fleet)
+
+
+def test_stage2_restart_mid_day(svc, monkeypatch):
+    if svc.t.name == "http" and not CONTAINER:
+        pytest.skip("DISPATCH_CONTAINER not set")
+    if svc.t.name == "inproc":
+        import app.server as server
+        monkeypatch.setattr(server, "SNAPSHOT_EVERY", 25)   # snapshot, then journal replay
+    seed, plan, tokens = make_day(11, restaurants=6, couriers=5, customers=4, orders=90,
+                                  span=2 * 3600, area=50)
+    svc.reset(seed)
+    fleet = Fleet(seed)
+    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60))
+    sim.run(until=3600)
+    before, exported = full_view(svc), export_doc(svc)
+    svc.t.restart()
+    if svc.t.name == "inproc":
+        assert svc.t.app.replay_mismatches == 0
+    assert full_view(svc) == before
+    assert export_doc(svc) == exported
+    sim.run()                     # the routes and the plans survived: the day goes on
+    check_day(svc, fleet)
+    assert full_view(svc) == uninterrupted(seed, plan, tokens, range(60, 3 * 3600, 60))
+
+
+def uninterrupted(seed, plan, tokens, ticks):
+    """The same day on a separate in-process service, without restart or transfer."""
+    twin = Svc(InProc(None))
+    twin.reset(seed)
+    Sim(twin, Fleet(seed), tokens, plan, ticks=ticks, verify_every=0).run()
+    return full_view(twin)
+
+
+def test_stage2_export_and_import_mid_day(svc):
+    """G8: departure state, pay so far, plans and routes survive an export and
+    an import in the middle of legs; the day ends as it does without them."""
+    seed, plan, tokens = make_day(17, restaurants=6, couriers=5, customers=4, orders=90,
+                                  span=2 * 3600, area=50)
+    svc.reset(seed)
+    fleet = Fleet(seed)
+    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60))
+    t = 1800
+    while True:   # stop where an order on board has already earned pay on a shared leg
+        sim.run(until=t)
+        aboard = [x for c in fleet.held for x in fleet.held[c]
+                  if fleet.orders[x]["picked_up_at"] is not None]
+        if any(fleet.pay[x] for x in aboard) or not sim.heap:
+            break
+        t += 60
+    assert any(fleet.pay[x] for x in aboard), "scenario: an order mid-leg with pay so far"
+    before, raw = full_view(svc), export_doc(svc)
+    svc.reset(SEED2)
+    status, out = svc.raw("POST", "/_test/import", raw)
+    assert status == 204, out
+    assert full_view(svc) == before and export_doc(svc) == raw
+    sim.run()
+    check_day(svc, fleet)
+    assert full_view(svc) == uninterrupted(seed, plan, tokens, range(60, 3 * 3600, 60))
+
+
+# ------------------------------------------------------ stage-1 upgrade ----
+
+STAGE1_SCRIPT = r'''
+import heapq, itertools, json, sys
+args = json.loads(sys.stdin.read())
+sys.path.insert(0, args["stage1_dir"])
+from app.server import App
+
+app = App(data_dir=None)
+calls = []
+
+
+def call(method, path, token=None, key=None, body=None):
+    headers = {}
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
+    if key is not None:
+        headers["Idempotency-Key"] = key
+    data = json.dumps(body).encode() if body is not None else b""
+    status, _, out = app.handle(method, path, headers, data)
+    if key is not None:
+        calls.append({"path": path, "token": token, "key": key, "body": body,
+                      "status": status, "response": out.decode("utf-8")})
+    return status, (json.loads(out) if out else None)
+
+
+def dist(a, b):
+    return abs(a["x"] - b["x"]) + abs(a["y"] - b["y"])
+
+
+seed = args["seed"]
+ops = seed["ops_token"]
+assert call("POST", "/_test/reset", body=seed)[0] == 204
+rest = {r["restaurant_id"]: r["location"] for r in seed["restaurants"]}
+ctok = {c["courier_id"]: c["token"] for c in seed["couriers"]}
+loc = {c["courier_id"]: c["location"] for c in seed["couriers"]}
+orders, pending, heap, n, keys = {}, {}, [], itertools.count(), itertools.count(1)
+for at, token, body in args["plan"]:
+    heapq.heappush(heap, (at, 1, next(n), ["order", token, body]))
+for at in args["ticks"]:
+    heapq.heappush(heap, (at, 2, next(n), ["tick"]))
+
+
+def dispatched(at, body):
+    for x in body["dispatches"]:
+        cid, o = x["courier_id"], orders[x["order_id"]]
+        t = max(at + 20 * dist(loc[cid], rest[o["restaurant_id"]]), o["ready_at"])
+        pending[cid] = ["picked_up", o["order_id"], t]
+        heapq.heappush(heap, (t, 0, next(n), ["report", cid, "picked_up", o["order_id"]]))
+
+
+def all_kinds():
+    kinds = {"idle" if c not in pending else pending[c][0] for c in ctok}
+    return kinds == {"idle", "picked_up", "delivered"}
+
+
+last = 0
+while heap and (heap[0][0] <= args["cut"] or not all_kinds()):
+    at, _, _, ev = heapq.heappop(heap)
+    last = at
+    key = "s1-%d" % next(keys)
+    if ev[0] == "order":
+        st, body = call("POST", "/orders", ev[1], key, dict(ev[2], at=at))
+        if st == 201:
+            orders[body["order"]["order_id"]] = body["order"]
+            dispatched(at, body)
+    elif ev[0] == "tick":
+        st, body = call("POST", "/ticks", ops, key, {"at": at})
+        assert st == 200, body
+        dispatched(at, body)
+    else:
+        cid, event, oid = ev[1], ev[2], ev[3]
+        st, body = call("POST", "/couriers/%s/reports" % cid, ctok[cid], key,
+                        {"event": event, "order_id": oid, "at": at})
+        assert st == 200, body
+        o = orders[oid]
+        if event == "picked_up":
+            loc[cid] = rest[o["restaurant_id"]]
+            t = at + 20 * dist(loc[cid], o["dropoff"])
+            pending[cid] = ["delivered", oid, t]
+            heapq.heappush(heap, (t, 0, next(n), ["report", cid, "delivered", oid]))
+        else:
+            loc[cid] = o["dropoff"]
+            del pending[cid]
+        dispatched(at, body)
+# stored refusals are completed responses too
+call("POST", "/ticks", ops, "s1-stale", {"at": 0})
+first = sorted(ctok)[0]
+call("POST", "/couriers/%s/reports" % first, ctok[first], "s1-wrong",
+     {"event": "picked_up", "order_id": "nope", "at": last})
+
+
+def pages(path, field):
+    out, after = [], None
+    while True:
+        st, page = call("GET", path + "?limit=200" + ("&after=" + after if after else ""), ops)
+        out += page[field]
+        if not page["has_more"]:
+            return out
+        after = page[field][-1]["order_id"]
+
+
+st, _, export = app.handle("GET", "/_test/export", {}, b"")
+assert st == 200
+sys.stdout.write(json.dumps({
+    "export": export.decode("ascii"), "calls": calls, "last": last, "pending": pending,
+    "couriers": {cid: call("GET", "/couriers/" + cid, ops)[1] for cid in ctok},
+    "orders": pages("/orders", "orders"), "ledger": pages("/ledger", "entries"),
+    "summary": call("GET", "/summary", ops)[1]}))
+'''
+
+
+def stage1_day(seed, plan, ticks, cut):
+    """Play a day on the FROZEN stage-1 service (in a subprocess: both stages'
+    packages are named `app`) and return its export, its completed responses
+    and its views at the end."""
+    if not os.path.isfile(os.path.join(STAGE1_DIR, "app", "server.py")):
+        pytest.skip("frozen stage-1 service not found at %s" % STAGE1_DIR)
+    env = {k: v for k, v in os.environ.items() if k != "DISPATCH_POLICY"}
+    proc = subprocess.run([sys.executable, "-I", "-c", STAGE1_SCRIPT],
+                          input=json.dumps({"stage1_dir": STAGE1_DIR, "seed": seed,
+                                            "plan": plan, "ticks": list(ticks),
+                                            "cut": cut}).encode(),
+                          capture_output=True, env=env, timeout=600)
+    assert proc.returncode == 0, proc.stderr.decode()[-4000:]
+    return json.loads(proc.stdout)
+
+
+def stage1_seed_and_plan(seed_no, **kw):
+    seed, plan, tokens = make_day(seed_no, caps=(1, 1), **kw)
+    for c in seed["couriers"]:
+        c.pop("capacity", None)     # a stage-1 reset has no capacity
+    return seed, plan, tokens
+
+
+def test_upgrade_from_a_stage1_export(svc):
+    seed, plan, tokens = stage1_seed_and_plan(5, restaurants=5, couriers=6, customers=4,
+                                              orders=80, span=3 * 3600, area=50)
+    s1 = stage1_day(seed, [p for p in plan if p[0] <= 5400], range(60, 5401, 60), cut=4800)
+    last = s1["last"]
+    raw = s1["export"].encode("ascii")
+    status, out = svc.raw("POST", "/_test/import", raw)
+    assert status == 204, out
+
+    def repeats():
+        """Every response completed before the export is repeated exactly."""
+        for c in s1["calls"]:
+            status, got = svc.raw("POST", c["path"], json.dumps(c["body"]).encode(),
+                                  token=c["token"], key=c["key"])
+            assert (status, got.decode("utf-8")) == (c["status"], c["response"]), c["key"]
+
+    repeats()
+    # stage-1 keys keep stage-1's comparison of body and path: a different body, or the
+    # same key on another path (a percent-encoded variant of the same courier), is reuse
+    for c in s1["calls"]:
+        if c["path"] == "/orders":
+            other = dict(c["body"], price=c["body"]["price"] + 1)
+            status, out = svc.post(c["path"], other, c["token"], key=c["key"])
+            assert (status, err(out)) == (409, "idempotency_key_reuse"), c["key"]
+            break
+    for c in s1["calls"]:
+        if c["path"].startswith("/couriers/"):
+            cid = c["path"].split("/")[2]
+            variant = "/couriers/%s/reports" % "".join("%%%02X" % b for b in cid.encode())
+            status, out = svc.post(variant, c["body"], c["token"], key=c["key"])
+            assert (status, err(out)) == (409, "idempotency_key_reuse"), c["key"]
+            break
+    for c in s1["calls"]:
+        if c["path"] == "/ticks" and c["status"] == 200:
+            status, out = svc.post(c["path"], {"at": c["body"]["at"] + 1}, c["token"], key=c["key"])
+            assert (status, err(out)) == (409, "idempotency_key_reuse"), c["key"]
+            break
+    # the day as stage 1 left it
+    assert all_pages(svc, "/orders", "orders") == s1["orders"]
+    assert all_pages(svc, "/ledger", "entries") == s1["ledger"]
+    assert svc.get("/summary")[1] == s1["summary"]
+    kinds = set()
+    for c in svc.get("/couriers")[1]["couriers"]:
+        old = s1["couriers"][c["courier_id"]]
+        assert {k: c[k] for k in old} == old and c["capacity"] == 1
+        oid = old["order_id"]
+        kinds.add(old["status"])
+        if old["status"] == "idle":
+            assert (c["order_ids"], c["route"]) == ([], [])
+        elif old["status"] == "to_pickup":
+            assert (c["order_ids"], c["route"]) == ([oid], [{"order_id": oid, "action": "pickup"},
+                                                            {"order_id": oid, "action": "dropoff"}])
+        else:
+            assert (c["order_ids"], c["route"]) == ([oid], [{"order_id": oid, "action": "dropoff"}])
+    assert kinds == {"idle", "to_pickup", "to_dropoff"}, kinds   # scenario precondition
+    assert [c["courier_id"] for c in svc.get("/couriers")[1]["couriers"]] == sorted(s1["couriers"])
+
+    # the day continues in stage 2: the couriers on their way report as stage 1 sent them
+    fleet = Fleet(seed)
+    fleet.adopt(svc)
+    sim = Sim(svc, fleet, tokens, [p for p in plan if p[0] > last],
+              ticks=range((last // 60 + 1) * 60, 4 * 3600, 60))
+    for cid, (event, oid, t) in sorted(s1["pending"].items()):
+        stop = {"order_id": oid, "action": "pickup" if event == "picked_up" else "dropoff"}
+        assert fleet.route[cid][0] == stop
+        sim.pending[cid] = stop
+        sim.push(t, 0, ("report", cid, stop))
+    sim.run()
+    check_day(svc, fleet)
+    repeats()
+    # stage 2's own export, after the upgrade
+    raw2 = export_doc(svc)
+    assert json.loads(raw2)["format"] != json.loads(raw)["format"]
+    before = full_view(svc)
+    svc.reset(SEED2)
+    status, out = svc.raw("POST", "/_test/import", raw2)
+    assert status == 204, out
+    assert full_view(svc) == before
+    repeats()
+    if svc.t.name == "inproc" or CONTAINER:
+        svc.t.restart()
+        assert full_view(svc) == before
+        repeats()
+
+
+def test_upgrade_rejects_altered_stage1_documents(svc):
+    seed, plan, _ = stage1_seed_and_plan(3, restaurants=3, couriers=3, customers=2,
+                                         orders=15, span=3600, area=40)
+    s1 = stage1_day(seed, plan, range(60, 3601, 60), cut=1800)
+    doc = json.loads(s1["export"])
+    svc.reset(SEED2)
+    assert svc.order(at=50)[0] == 201
+    stage2_format = json.loads(export_doc(svc))["format"]
+    before = full_view(svc)
+    tampered = json.loads(s1["export"])
+    tampered["payload"]["seed"]["ops_token"] = "stolen"
+    relabelled = dict(doc, format=stage2_format)          # stage-1 MAC under the stage-2 marker
+    own = json.loads(export_doc(svc))
+    own_as_stage1 = dict(own, format=doc["format"])       # stage-2 MAC under the stage-1 marker
+    for bad in (tampered, relabelled, own_as_stage1, dict(doc, mac="0" * 64)):
+        status, out = svc.req("POST", "/_test/import", bad)
+        assert (status, err(out)) == (422, "validation_failed")
+        assert full_view(svc) == before
+    status, out = svc.req("POST", "/_test/import", doc)    # after a client's JSON round trip
+    assert status == 204, out
+    assert svc.get("/summary")[1] == s1["summary"]
+
+
+# --------------------------------------------------------- export cache ----
+
+def assert_export_current(svc):
+    """GET /_test/export shows the state as it is now: the same bytes twice, the
+    bytes a fresh build gives (in-process), and a separate service that imports
+    them shows the same day."""
+    raw = export_doc(svc)
+    assert export_doc(svc) == raw
+    if svc.t.name == "inproc":
+        from app import contract as C
+        assert raw == C.build_export(json.loads(json.dumps(svc.t.app._payload())))
+    other = Svc(InProc(None))
+    status, out = other.raw("POST", "/_test/import", raw)
+    assert status == 204, out
+    assert full_view(other) == full_view(svc)
+    return raw
+
+
+def test_export_follows_every_change(svc):
+    svc.reset(SEED2)
+    seen = [assert_export_current(svc)]
+
+    def changed():
+        raw = assert_export_current(svc)
+        assert raw != seen[-1]
+        seen.append(raw)
+
+    def same():
+        assert export_doc(svc) == seen[-1]
+
+    key = new_key()
+    status, body = svc.order(at=100, key=key)
+    assert status == 201, body
+    changed()
+    oid = body["order"]["order_id"]
+    assert svc.order(at=100, key=key)[0] == 201                         # a repeat
+    same()
+    assert err(svc.order(at=100, key=key, price=9000)[1]) == "idempotency_key_reuse"
+    same()
+    assert svc.order(at=100, price=5)[0] == 422
+    assert svc.order(at=100, token="nope")[0] == 401
+    assert svc.order(at=100, token=OPS)[0] == 403
+    for path in ("/summary", "/couriers", "/orders", "/ledger", "/orders/" + oid,
+                 "/summary?as_of=50", "/couriers/k1"):
+        assert svc.get(path)[0] == 200
+    assert svc.raw("GET", "/console")[0] == 200
+    same()
+    assert svc.tick(160)[0] == 200
+    changed()
+    assert err(svc.tick(150)[1]) == "stale_time"                         # a stored refusal
+    changed()
+    assert err(svc.report("k1", "picked_up", "zzz", 160)[1]) == "wrong_order"
+    changed()
+    # orders, reports and ticks of a short day, with the export checked after each
+    fleet = Fleet(SEED2)
+    fleet.adopt(svc)
+    plan = [(200 + 40 * i, (U1, U2)[i % 2], {"restaurant_id": ("r1", "r2")[i % 2],
+                                            "dropoff": {"x": 20 + i, "y": 30}, "price": 6000})
+            for i in range(6)]
+    sim = Sim(svc, fleet, {c["courier_id"]: c["token"] for c in SEED2["couriers"]}, plan,
+              ticks=range(180, 3600, 600), on_response=lambda at: changed())
+    for cid, r in fleet.route.items():
+        if r:   # left idle when its first order was dispatched
+            sim.leave(cid, fleet.orders[r[0]["order_id"]]["dispatched_at"])
+    sim.run()
+    assert sum(fleet.count.values()) >= 1
+    # an import replaces the state; the export is then that state
+    earlier = seen[3]
+    status, out = svc.raw("POST", "/_test/import", earlier)
+    assert status == 204, out
+    assert assert_export_current(svc) == earlier
+    seen.append(earlier)
+    svc.reset(SEED2)
+    changed()
+    if svc.t.name == "inproc" or CONTAINER:
+        svc.order(at=10)
+        changed()
+        svc.t.restart()
+        same()
+
+
+def burst(calls):
+    """Start the zero-argument callables together; (result, seconds) in input order."""
+    barrier = threading.Barrier(len(calls))
+
+    def run(f):
+        try:
+            barrier.wait(timeout=10)
+        except threading.BrokenBarrierError:
+            pass
+        t0 = time.perf_counter()
+        r = f()
+        return r, time.perf_counter() - t0
+
+    with ThreadPoolExecutor(max_workers=len(calls)) as ex:
+        return list(ex.map(run, calls))
+
+
+def test_ten_exports_and_forty_reads_in_flight(svc):
+    """Reviwer's stage-1 pattern: 10 exports + 40 list reads in flight, from a
+    cold export cache. DISPATCH_HEAVY=1 plays a full-size day first (300
+    restaurants, 200 couriers, 5,000 orders) and holds each request to 1 s."""
+    if HEAVY:
+        seed, plan, tokens = make_day(99, restaurants=300, couriers=200, customers=120,
+                                      orders=5000, span=12 * 3600, area=200)
+        ticks, every = range(60, 13 * 3600, 60), 0
+    else:
+        seed, plan, tokens = make_day(13, restaurants=10, couriers=8, customers=6,
+                                      orders=150, span=3 * 3600, area=60)
+        ticks, every = range(60, 4 * 3600, 60), 25
+    svc.reset(seed)
+    fleet = Fleet(seed)
+    sim = Sim(svc, fleet, tokens, plan, ticks=ticks, verify_every=every)
+    t0 = time.perf_counter()
+    sim.run()
+    played = time.perf_counter() - t0
+    fleet.verify(svc)
+    assert svc.tick(sim.now + 60)[0] == 200          # the export cache is cold now
+    res = burst([lambda: svc.raw("GET", "/_test/export")] * 10 +
+                [lambda: svc.raw("GET", "/orders?limit=200", token=OPS)] * 40)
+    exports = {r[1] for r, _ in res[:10]}
+    assert all(r[0] == 200 for r, _ in res) and len(exports) == 1
+    assert exports == {export_doc(svc)}
+    slowest = max(s for _, s in res)
+    sys.stderr.write("\n[burst] %s: %d orders accepted, %d responses played in %.1f s; "
+                     "export %d bytes; slowest of 10 exports + 40 reads %.3f s\n"
+                     % (svc.t.name, len(fleet.orders), sim.responses, played,
+                        len(next(iter(exports))), slowest))
+    if HEAVY:
+        assert slowest <= 1.0
+
+
+# ---------------------------------------------------------------- console ----
+
+def test_console_page_is_served_self_contained(svc):
+    status, out = svc.raw("GET", "/console")              # no token needed
+    assert status == 200
+    html = out.decode("utf-8")
+    for tid in ("console-token", "console-open", "console-refresh", "console-error",
+                "orders-status"):
+        assert html.count('data-testid="%s"' % tid) == 1, tid
+    assert re.findall(r'<option value="([^"]*)"', html) == ["", "placed", "dispatched",
+                                                            "picked_up", "delivered"]
+    refs = re.findall(r'\b(?:src|href|action)\s*=\s*["\']([^"\']*)', html)
+    assert all(r.startswith("data:") for r in refs), refs
+    assert not re.search(r"https?:|@import|url\(", html, re.I)
+    assert svc.raw("GET", "/console?x=1")[0] == 200
+    status, out = svc.raw("POST", "/console", b"{}")
+    assert (status, err(json.loads(out))) == (405, "method_not_allowed")
+    if svc.t.name == "inproc":
+        _, headers, _ = svc.t.app.handle("GET", "/console", {}, b"")
+        assert headers["Content-Type"].startswith("text/html")
+        assert "default-src 'none'" in headers["Content-Security-Policy"]
