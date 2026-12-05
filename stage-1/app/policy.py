@@ -274,10 +274,223 @@ class AcceptHalfPolicy(ReferencePolicy):
         return 2 * rise < price
 
 
+class LeastDelayPolicy(ReferencePolicy):
+    """Experiment E2 `least-delay` (checks/measure/ledger.md, causes C3 and C2), on `reference`.
+
+    One change, the tie-break among the placements with the maximal rise: prefer the smallest
+    delta_end, the time the courier's queue ends after the insertion minus the time it ended
+    before (the same plan as §12: next-free time, then the queue carried in turn); then the
+    lowest courier_id, then the earliest position. Acceptance (_cannot_accept), dispatch and the
+    engine's rule-4 net are unchanged.
+
+    Pruning: as in ReferencePolicy.place, except that equal rises must now be evaluated, so a
+    candidate is dropped only when its running rise is strictly below the best rise. When the
+    walk after the insertion reaches a start identical to the old one, the rest of the queue is
+    unchanged and delta_end = 0. test_engine.py checks this against an unpruned reading.
+    """
+
+    name = "least-delay"
+
+    def place(self, order, at):
+        new = self._order_info(order)
+        nrx, nry, ndx, ndy, nready, nprom, nprice, nride = new
+        info = self._info
+        cannot_accept = self._cannot_accept
+        best = None  # (rise, delta_end, courier_id, position)
+
+        for cid in self.engine.courier_ids:
+            queue = self.queues[cid]
+            t, x, y = self._next_free(cid, at)
+            starts = []
+            vals = []
+            feasible = True
+            for oid in queue:
+                rx, ry, dx, dy, ready, prom, price, ride = info[oid]
+                starts.append((t, x, y))
+                if t > prom:
+                    feasible = False
+                    break
+                pick = t + SECONDS_PER_BLOCK * (abs(x - rx) + abs(y - ry))
+                if pick < ready:
+                    pick = ready
+                arr = pick + ride
+                late = arr - prom
+                if late > LATE_LIMIT:
+                    feasible = False
+                    break
+                vals.append(late_value(price, late))
+                t, x, y = arr, dx, dy
+            if not feasible:
+                continue
+            starts.append((t, x, y))
+            old_end = t
+
+            n = len(queue)
+            for i in range(n + 1):
+                t, x, y = starts[i]
+                if t > nprom:
+                    break
+                pick = t + SECONDS_PER_BLOCK * (abs(x - nrx) + abs(y - nry))
+                if pick < nready:
+                    pick = nready
+                arr = pick + nride
+                late = arr - nprom
+                if late > LATE_LIMIT:
+                    continue
+                rise = late_value(nprice, late)
+                if cannot_accept(rise, nprice) or (best is not None and rise < best[0]):
+                    continue
+                t, x, y = arr, ndx, ndy
+                ok = True
+                delta = None
+                for j in range(i, n):
+                    if (t, x, y) == starts[j]:
+                        delta = 0  # the rest of the queue, and so its end, are unchanged
+                        break
+                    rx, ry, dx, dy, ready, prom, price, ride = info[queue[j]]
+                    if t > prom:
+                        ok = False
+                        break
+                    pick = t + SECONDS_PER_BLOCK * (abs(x - rx) + abs(y - ry))
+                    if pick < ready:
+                        pick = ready
+                    arr = pick + ride
+                    late = arr - prom
+                    if late > LATE_LIMIT:
+                        ok = False
+                        break
+                    rise += late_value(price, late) - vals[j]
+                    if cannot_accept(rise, nprice) or (best is not None and rise < best[0]):
+                        ok = False
+                        break
+                    t, x, y = arr, dx, dy
+                if not ok:
+                    continue
+                if delta is None:
+                    delta = t - old_end
+                if best is None or rise > best[0] or (rise == best[0] and delta < best[1]):
+                    best = (rise, delta, cid, i)
+
+        if best is None:  # no feasible placement passes _cannot_accept
+            return False
+        _, _, cid, pos = best
+        self.queues[cid].insert(pos, order["order_id"])
+        info[order["order_id"]] = new
+        return True
+
+
+class IdleTakesOver:
+    """Experiment E3 `+idle-takes-over` (checks/measure/ledger.md, causes C3 and C2): a mixin
+    placed before a ReferencePolicy subclass that adds one step to dispatch(at).
+
+    After the queue heads are dispatched as before, each courier c that is still idle with an
+    empty queue (courier_id order) considers every queued order o in another courier k's queue:
+        arr_c(o) = max(at + travel(c, R_o), ready_o) + ride_o
+        arr_k(o) = o's arrival in k's current plan (next-free time, then k's queue in turn)
+    o is a candidate iff arr_c(o) < arr_k(o). The chosen candidate has the largest value gain
+    value(arr_c) - value(arr_k) (§9 value at late = arrival - promised_by), then the largest time
+    saved arr_k - arr_c, then the lowest order_id. It leaves k's queue and is dispatched to c in
+    the same response. Removing an order never delays the rest of k's queue, so only k's plan is
+    recomputed. A courier or an order is never named twice. Placement and the net are unchanged.
+
+    A courier given its queue head in this same response is not yet updated in the engine, so
+    its plan starts from that head: max(at + travel(location, R), ready_at) + ride, at D.
+    """
+
+    def _plan(self, cid, at, head):
+        """[(arrival, order_id), ...] for cid's queue. head: the order dispatched to cid in this
+        response, or None."""
+        info = self._info
+        if head is None:
+            t, x, y = self._next_free(cid, at)
+        else:
+            o = self.engine.orders[head]
+            r = self.engine.restaurants[o["restaurant_id"]]["location"]
+            loc = self.engine.couriers[cid]["location"]
+            d = o["dropoff"]
+            pick = at + SECONDS_PER_BLOCK * (abs(loc["x"] - r["x"]) + abs(loc["y"] - r["y"]))
+            if pick < o["ready_at"]:
+                pick = o["ready_at"]
+            t = pick + SECONDS_PER_BLOCK * (abs(r["x"] - d["x"]) + abs(r["y"] - d["y"]))
+            x, y = d["x"], d["y"]
+        plan = []
+        for oid in self.queues[cid]:
+            rx, ry, dx, dy, ready, prom, price, ride = info[oid]
+            pick = t + SECONDS_PER_BLOCK * (abs(x - rx) + abs(y - ry))
+            if pick < ready:
+                pick = ready
+            t = pick + ride
+            x, y = dx, dy
+            plan.append((t, oid))
+        return plan
+
+    def dispatch(self, at):
+        out = super().dispatch(at)
+        couriers = self.engine.couriers
+        heads = {cid: oid for cid, oid in out}
+        takers = [cid for cid in self.engine.courier_ids
+                  if couriers[cid]["status"] == "idle" and cid not in heads and not self.queues[cid]]
+        if not takers:
+            return out
+        plans = {}
+        for k in self.engine.courier_ids:
+            if self.queues[k]:
+                plans[k] = self._plan(k, at, heads.get(k))
+        if not plans:
+            return out
+        info = self._info
+        for c in takers:
+            loc = couriers[c]["location"]
+            cx, cy = loc["x"], loc["y"]
+            best = None  # (gain, saved, order_id, k)
+            for k, plan in plans.items():
+                for arr_k, oid in plan:
+                    rx, ry, dx, dy, ready, prom, price, ride = info[oid]
+                    pick = at + SECONDS_PER_BLOCK * (abs(cx - rx) + abs(cy - ry))
+                    if pick < ready:
+                        pick = ready
+                    arr_c = pick + ride
+                    if arr_c >= arr_k:
+                        continue
+                    gain = late_value(price, arr_c - prom) - late_value(price, arr_k - prom)
+                    saved = arr_k - arr_c
+                    if (best is None or gain > best[0] or (gain == best[0] and (
+                            saved > best[1] or (saved == best[1] and oid < best[2])))):
+                        best = (gain, saved, oid, k)
+            if best is None:
+                continue
+            _, _, oid, k = best
+            self.queues[k].remove(oid)
+            info.pop(oid, None)
+            out.append((c, oid))
+            if self.queues[k]:
+                plans[k] = self._plan(k, at, heads.get(k))
+            else:
+                del plans[k]
+            if not plans:
+                break
+        return out
+
+
+class IdleTakesOverPolicy(IdleTakesOver, ReferencePolicy):
+    """Experiment E3 on `reference`."""
+
+    name = "idle-takes-over"
+
+
+class LeastDelayIdlePolicy(IdleTakesOver, LeastDelayPolicy):
+    """Experiments E2 + E3: E3 measured against `least-delay` if E2 is kept."""
+
+    name = "least-delay+idle"
+
+
 POLICIES = {
     ReferencePolicy.name: ReferencePolicy,
     AcceptPositivePolicy.name: AcceptPositivePolicy,
     AcceptHalfPolicy.name: AcceptHalfPolicy,
+    LeastDelayPolicy.name: LeastDelayPolicy,
+    IdleTakesOverPolicy.name: IdleTakesOverPolicy,
+    LeastDelayIdlePolicy.name: LeastDelayIdlePolicy,
 }
 
 DEFAULT_POLICY = ReferencePolicy.name

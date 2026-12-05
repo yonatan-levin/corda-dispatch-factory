@@ -197,11 +197,67 @@ class UnprunedAcceptHalfPolicy(UnprunedReferencePolicy):
     _cannot_accept = staticmethod(AcceptHalfPolicy._cannot_accept)
 
 
+class UnprunedLeastDelayPolicy(UnprunedReferencePolicy):
+    """E2 read literally: value and end time of every candidate queue from scratch; max rise,
+    then min delta_end, then courier_id, then position; then the reference acceptance test."""
+
+    name = "unpruned-least-delay"
+
+    def _queue_eval(self, queue_infos, start):
+        t, x, y = start
+        total = 0
+        for rx, ry, dx, dy, ready, prom, price, ride in queue_infos:
+            if t > prom:
+                return None
+            pick = max(t + travel_seconds(xy(x, y), xy(rx, ry)), ready)
+            arr = pick + ride
+            if arr - prom > 1800:
+                return None
+            total += late_value(price, arr - prom)
+            t, x, y = arr, dx, dy
+        return total, t
+
+    def place(self, order, at):
+        new = self._order_info(order)
+        best = None
+        for cid in self.engine.courier_ids:
+            start = self._next_free(cid, at)
+            infos = [self._info[oid] for oid in self.queues[cid]]
+            old = self._queue_eval(infos, start)
+            for i in range(len(infos) + 1):
+                cand = self._queue_eval(infos[:i] + [new] + infos[i:], start)
+                if cand is None:
+                    continue
+                rise, delta = cand[0] - old[0], cand[1] - old[1]
+                if best is None or rise > best[0] or (rise == best[0] and delta < best[1]):
+                    best = (rise, delta, cid, i)
+        if best is None or self._cannot_accept(best[0], order["price"]):
+            return False
+        self.queues[best[2]].insert(best[3], order["order_id"])
+        self._info[order["order_id"]] = new
+        return True
+
+
+class UnprunedIdleTakesOverPolicy(policy_module.IdleTakesOver, UnprunedReferencePolicy):
+    """E3 with the unpruned §12 placement: checks the pruned search on E3's queue states."""
+
+    name = "unpruned-idle-takes-over"
+
+
+class UnprunedLeastDelayIdlePolicy(policy_module.IdleTakesOver, UnprunedLeastDelayPolicy):
+    """E2 + E3 with the unpruned E2 placement."""
+
+    name = "unpruned-least-delay+idle"
+
+
 # Every registered policy and its literal, unpruned reading.
 UNPRUNED = {
     "reference": UnprunedReferencePolicy,
     "accept-positive": UnprunedAcceptPositivePolicy,
     "accept-half": UnprunedAcceptHalfPolicy,
+    "least-delay": UnprunedLeastDelayPolicy,
+    "idle-takes-over": UnprunedIdleTakesOverPolicy,
+    "least-delay+idle": UnprunedLeastDelayIdlePolicy,
 }
 
 
@@ -504,6 +560,61 @@ def test_accept_half_threshold():
     # prep 199 -> late 901 -> 3596 < 3600: refused.
     status, body = place(Engine(seed, policy="accept-half"), "rB", xy(100, 0), 7200, 0)
     assert (status, body["error"]["code"]) == (409, "no_capacity")
+
+
+def test_least_delay_prefers_the_courier_whose_queue_grows_least():
+    # Both couriers deliver on time (equal rise = price). c1 is 30 blocks away, c2 is 5:
+    # delta_end is 800 for c1 and 300 for c2. The reference takes the lowest id.
+    seed = make_seed({"r1": ((100, 100), 0)}, {"c1": (100, 130), "c2": (100, 105)})
+    for name, expected in (("reference", "c1"), ("least-delay", "c2")):
+        status, body = place(Engine(seed, policy=name), "r1", xy(110, 100), 5000, 0)
+        assert status == 201
+        assert body["dispatches"] == [{"courier_id": expected,
+                                       "order_id": body["order"]["order_id"]}], name
+
+
+def test_least_delay_keeps_the_rise_first_and_the_reference_threshold():
+    # c2 is nearer, but only c1 delivers on time: the larger rise wins over the smaller delay.
+    seed = make_seed({"r1": ((100, 100), 0)}, {"c1": (100, 140), "c2": (100, 190)})
+    status, body = place(Engine(seed, policy="least-delay"), "r1", xy(100, 100), 5000, 0)
+    assert body["dispatches"][0]["courier_id"] == "c1"
+    # The 3/4 test is the reference's: late 451 is refused here too.
+    seed = make_seed({"rB": ((100, 0), 649)}, {"c1": (0, 0)})
+    assert place(Engine(seed, policy="least-delay"), "rB", xy(100, 0), 7200, 0)[0] == 409
+
+
+def test_idle_courier_takes_over_a_queued_order():
+    # Both couriers at the restaurant. A goes to c1. C ties on rise between c1's queue and the
+    # idle c2, so the §12 tie rule queues it behind A on c1 (cause C3).
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (0, 0)})
+    ref = Engine(seed, policy="reference")
+    a = place(ref, "r1", xy(10, 0), 5000, 0)[1]
+    assert a["dispatches"] == [{"courier_id": "c1", "order_id": a["order"]["order_id"]}]
+    c = place(ref, "r1", xy(0, 10), 5000, 0)[1]
+    assert c["dispatches"] == [] and ref.policy.queues["c1"] == [c["order"]["order_id"]]
+    # With E3 the idle c2 takes C in the same response: it arrives at 200 instead of 600.
+    eng = Engine(seed, policy="idle-takes-over")
+    place(eng, "r1", xy(10, 0), 5000, 0)
+    c = place(eng, "r1", xy(0, 10), 5000, 0)[1]
+    assert c["dispatches"] == [{"courier_id": "c2", "order_id": c["order"]["order_id"]}]
+    assert eng.policy.queues == {"c1": [], "c2": []}
+    check_invariants(eng)
+
+
+def test_idle_take_over_needs_an_idle_courier_with_an_empty_queue():
+    # B ties onto c1's queue and the idle c2 takes it over (gain 0, time saved 200 s). Then
+    # nobody is idle, so the next tied order stays queued.
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (0, 0)})
+    eng = Engine(seed, policy="idle-takes-over")
+    place(eng, "r1", xy(5, 0), 5000, 0)                    # c1, free at 100 at (5, 0)
+    b = place(eng, "r1", xy(0, 5), 5000, 0)[1]             # tie -> c1's queue, then c2 takes it
+    assert b["dispatches"][0]["courier_id"] == "c2"
+    # Nobody is idle now; a third order queues and stays queued.
+    d = place(eng, "r1", xy(3, 0), 5000, 0)[1]
+    assert d["dispatches"] == []
+    queued = [oid for q in eng.policy.queues.values() for oid in q]
+    assert queued == [d["order"]["order_id"]]
+    check_invariants(eng)
 
 
 @pytest.mark.parametrize("name", sorted(n for n in policy_module.POLICIES if n != "reference"))
