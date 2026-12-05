@@ -31,7 +31,8 @@ places listed first. The engine and the policy are described in [`ENGINE.md`](EN
   the export is in the stage-4 format, `dispatch-state-export/stage-4/v1`, with its own key.
 - The console shows cancellations, couriers that went offline and second pickups (see
   Console).
-- The default policy is `reference`, the stage-4 starting policy (L12).
+- The default policy is `replan-scheduled` (S4-E1, kept by the stage-4 measure);
+  `DISPATCH_POLICY=reference` selects the stage-4 starting policy, the fallback (L12).
 
 ## What stage 3 changed in the HTTP service
 

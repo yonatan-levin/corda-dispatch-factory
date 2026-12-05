@@ -2,8 +2,9 @@
 
 `reference` is the stage-4 starting policy ("A starting policy" in stage-4.md, contract L11): the
 stage-3 reference (J9 with K1, K2 and K7) with exactly the spec's changes. It is the zero mark of
-the stage-4 score and the stage-4 fallback, and the default (L12: stage 3's replan-scheduled is
-not carried into the fallback).
+the stage-4 score and the stage-4 fallback (L12: stage 3's replan-scheduled is not carried into
+the fallback). The default is `replan-scheduled` (S4-E1, kept by the stage-4 measure);
+DISPATCH_POLICY=reference selects the reference.
 
 A policy object is attached to one Engine and has this interface:
 
@@ -816,8 +817,9 @@ POLICIES = {
     ReplanScheduledPolicy.name: ReplanScheduledPolicy,
 }
 
-# L12: the stage-4 fallback and default is the reference; stage 3's replan-scheduled is not carried.
-DEFAULT_POLICY = ReferencePolicy.name
+# The default is S4-E1 replan-scheduled, kept by the stage-4 measure (checks/measure/ledger.md);
+# the reference, the stage-4 fallback (L12), stays selectable (DISPATCH_POLICY=reference).
+DEFAULT_POLICY = ReplanScheduledPolicy.name
 
 
 def make_policy(name, engine):

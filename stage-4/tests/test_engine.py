@@ -1166,15 +1166,16 @@ def test_every_registered_policy_has_an_unpruned_cross_check():
 
 def test_policy_env_var_selects_and_rejects(monkeypatch):
     seed = make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)})
-    # L12: the stage-4 default and fallback is the reference; replan-scheduled is not carried
-    assert policy_module.DEFAULT_POLICY == "reference"
+    # The default is replan-scheduled (S4-E1, kept by the stage-4 measure); the reference, the
+    # stage-4 fallback (L12), stays selectable by name and through the environment
+    assert policy_module.DEFAULT_POLICY == "replan-scheduled"
     monkeypatch.delenv("DISPATCH_POLICY", raising=False)
-    assert Engine(seed).policy.name == "reference"
+    assert Engine(seed).policy.name == "replan-scheduled"
     monkeypatch.setenv("DISPATCH_POLICY", "")
-    assert Engine(seed).policy.name == "reference"
+    assert Engine(seed).policy.name == "replan-scheduled"
+    assert Engine(seed, policy="reference").policy.name == "reference"
     monkeypatch.setenv("DISPATCH_POLICY", "reference")
     assert Engine(seed).policy.name == "reference"
-    # S4-E1: replan-scheduled is re-implemented for stage 4 beside the reference (not the default)
     monkeypatch.setenv("DISPATCH_POLICY", "replan-scheduled")
     assert Engine(seed).policy.name == "replan-scheduled"
     for name in ("idle-takes-over",):    # not carried into stage 4
@@ -2726,7 +2727,7 @@ def test_a_stage_three_state_converts_and_the_day_continues():
     state3["policy"]["state"]["replaced"] = []
     assert Engine.from_state(state3).policy.name == "replan-scheduled"
     state3["policy"]["name"] = "idle-takes-over"
-    assert Engine.from_state(state3).policy.name == "reference"
+    assert Engine.from_state(state3).policy.name == policy_module.DEFAULT_POLICY
     bad = json.loads(json.dumps(engine.to_state()))
     bad["policy"]["name"] = "idle-takes-over"
     with pytest.raises(ValueError):

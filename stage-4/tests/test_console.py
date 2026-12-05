@@ -70,7 +70,10 @@ def day(service):
         return any(s["action"] == "second_pickup" for c in svc.get("/couriers")[1]["couriers"]
                    for s in c["route"])
 
-    while not second_pickup_shown() and sim.heap:    # stop where a route shows a second pickup
+    def scenario():
+        return second_pickup_shown() and svc.get("/orders")[1]["has_more"]
+
+    while not scenario() and sim.heap:  # stop where a route shows a second pickup, >50 orders
         sim.run(until=sim.heap[0][0])
     assert second_pickup_shown(), "scenario: a route with a second pickup"
     assert svc.get("/orders")[1]["has_more"], "scenario: more than 50 orders"
