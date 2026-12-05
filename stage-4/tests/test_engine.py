@@ -24,7 +24,7 @@ if str(STAGE_DIR) not in sys.path:
 
 from app import policy as policy_module  # noqa: E402
 from app.engine import Engine  # noqa: E402
-from app.policy import ReferencePolicy  # noqa: E402
+from app.policy import ReferencePolicy, ReplanScheduledPolicy  # noqa: E402
 from app.rules import Traffic, blocks, late_value, leg_share, split_price, split_price2, travel_seconds  # noqa: E402
 
 
@@ -431,7 +431,18 @@ class UnprunedReferencePolicy(ReferencePolicy):
         return True
 
 
-UNPRUNED = {"reference": UnprunedReferencePolicy}
+class UnprunedReplanScheduledPolicy(ReplanScheduledPolicy):
+    """S4-E1 read literally: every value from scratch (I8, J9, L11), every candidate built."""
+
+    name = "unpruned-replan-scheduled"
+    _plan_value = UnprunedReferencePolicy._plan_value
+    place = UnprunedReferencePolicy.place
+
+    def _value(self, cid, at):
+        return self._plan_value(cid, list(self.plans[cid]), self._info, at)
+
+
+UNPRUNED = {"reference": UnprunedReferencePolicy, "replan-scheduled": UnprunedReplanScheduledPolicy}
 
 
 def check_invariants(engine):
@@ -1163,7 +1174,10 @@ def test_policy_env_var_selects_and_rejects(monkeypatch):
     assert Engine(seed).policy.name == "reference"
     monkeypatch.setenv("DISPATCH_POLICY", "reference")
     assert Engine(seed).policy.name == "reference"
-    for name in ("replan-scheduled", "idle-takes-over"):    # not carried into stage 4
+    # S4-E1: replan-scheduled is re-implemented for stage 4 beside the reference (not the default)
+    monkeypatch.setenv("DISPATCH_POLICY", "replan-scheduled")
+    assert Engine(seed).policy.name == "replan-scheduled"
+    for name in ("idle-takes-over",):    # not carried into stage 4
         monkeypatch.setenv("DISPATCH_POLICY", name)
         with pytest.raises(ValueError):
             Engine(seed)
@@ -2706,12 +2720,15 @@ def test_a_stage_three_state_converts_and_the_day_continues():
     assert engine.stats()["net_dispatches"] == sim3.engine.stats()["net_dispatches"]
     assert without_stage4_fields(sim4.log) == sim3.log[mark:] and len(sim4.log) > 100
     assert stage3_summary(engine.summary()) == sim3.engine.summary()
-    # A stage-3 state saved under stage 3's default policy loads under the stage-4 default.
+    # A stage-3 state saved under stage 3's default policy: with S4-E1 registered, the stored
+    # name resolves to it; a name stage 4 does not have loads under the stage-4 default (L9).
     state3["policy"]["name"] = "replan-scheduled"
     state3["policy"]["state"]["replaced"] = []
+    assert Engine.from_state(state3).policy.name == "replan-scheduled"
+    state3["policy"]["name"] = "idle-takes-over"
     assert Engine.from_state(state3).policy.name == "reference"
     bad = json.loads(json.dumps(engine.to_state()))
-    bad["policy"]["name"] = "replan-scheduled"
+    bad["policy"]["name"] = "idle-takes-over"
     with pytest.raises(ValueError):
         Engine.from_state(bad)      # a version-4 state keeps its policy name strictly
 
@@ -2736,4 +2753,109 @@ def test_stage4_request_timing_at_largest_size(label, lo, hi, span, reach):
           f"cancelled {summary['cancelled']}, delivered {summary['delivered']}, net {engine.stats()['net_dispatches']}")
     check_invariants(engine)
     assert every[-1] < 0.25
+
+
+# --------------------------------------------------------------------------- S4-E1 replan-scheduled
+
+def replan_world4(world_seed, table=None, shifts=0.4, n_orders=300, day=3 * 3600):
+    rng = random.Random(world_seed)
+    return random_day4(rng, 10, 7, n_orders, day, lo=150, hi=249, traffic=TABLES[table],
+                       shifts=shifts, scheduled=0.35, two=0.3, cancel=0.1, offline=0.3)
+
+
+@pytest.mark.parametrize("world_seed,table,shifts", [
+    (451, None, 0.0), (452, "RUSH", 0.5), (453, "FALLING", 0.3), (454, "RISING", 0.0),
+])
+def test_replan_scheduled_pruned_matches_unpruned_reading_stage4(monkeypatch, world_seed, table, shifts):
+    monkeypatch.setitem(policy_module.POLICIES, UnprunedReplanScheduledPolicy.name,
+                        UnprunedReplanScheduledPolicy)
+    day = 3 * 3600
+    seed, orders, cancels, off = replan_world4(world_seed, table, shifts)
+    logs = []
+    for name in ("replan-scheduled", UnprunedReplanScheduledPolicy.name, "reference"):
+        sim = Sim4(Engine(seed, policy=name), orders, cancels, off, 0.1, rng_seed=world_seed)
+        sim.run_until(day + 5 * 3600)
+        check_invariants(sim.engine)
+        check_responses(sim.log)
+        logs.append(sim.log)
+    assert logs[0] == logs[1]
+    print(f"\n[world {world_seed}] replan-scheduled differs from reference: {logs[0] != logs[2]}")
+
+
+def test_replan_scheduled_stage4_is_deterministic_and_its_state_round_trips():
+    day = 3 * 3600
+    end = day + 5 * 3600
+    seed, orders, cancels, off = replan_world4(455, "RUSH", 0.5)
+    a = Sim4(Engine(seed, policy="replan-scheduled"), orders, cancels, off, 0.1, rng_seed=5)
+    a.run_until(end)
+    b = Sim4(Engine(seed, policy="replan-scheduled"), orders, cancels, off, 0.1, rng_seed=5)
+    b.run_until(end)
+    assert a.log == b.log
+    # mid-day state (with orders already re-placed) round-trips and the day continues the same
+    x = Sim4(Engine(seed, policy="replan-scheduled"), orders, cancels, off, 0.1, rng_seed=5)
+    x.run_until(5000)
+    state = json.loads(json.dumps(x.engine.to_state()))
+    assert state["policy"]["name"] == "replan-scheduled" and state["policy"]["state"]["replaced"]
+    y = Sim4(Engine.from_state(state), orders, cancels, off, 0.1)
+    y.set_state(x.state())
+    assert y.engine.to_state() == x.engine.to_state()
+    mark = len(x.log)
+    x.run_until(end)
+    y.run_until(end)
+    assert y.log == x.log[mark:] and len(y.log) > 100
+    assert y.engine.to_state() == x.engine.to_state()
+    assert x.log == a.log
+
+
+def test_replan_scheduled_stage4_moves_a_scheduled_order_when_its_window_opens():
+    # As in S3-E1: S (scheduled, ready 4000, promised 5100) goes to c1 at 0 (a tie with c2,
+    # whose shift starts at 2000). X (price 100000) then goes to c1 before S and pushes S to
+    # 1260 s late. When S's window opens (tick at 2200) c2 makes it on time: it is moved to c2
+    # and dispatched there. The reference leaves it on c1.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 60)}, {"c1": (0, 0), "c2": (5, 0)}),
+                       {"c2": (2000, 30000)})
+    tp, td = (lambda o: (o, "pickup")), (lambda o: (o, "dropoff"))
+    for name, moved in (("reference", False), ("replan-scheduled", True)):
+        engine = Engine(seed, policy=name)
+        s = place(engine, "r1", xy(10, 0), 4000, 0, scheduled_for=4000)[1]
+        assert s["dispatches"] == []
+        s = s["order"]["order_id"]
+        assert engine.policy.plans["c1"] == [tp(s), td(s)]
+        status, body = place(engine, "r1", xy(0, 150), 100000, 100)
+        x = body["order"]["order_id"]
+        assert status == 201 and body["dispatches"] == [{"courier_id": "c1", "order_id": x}]
+        assert engine.policy.plans["c1"] == [tp(x), td(x), tp(s), td(s)]
+        assert engine.report("c1", "picked_up", x, 160)[0] == 200
+        assert engine.tick(2199)[1]["dispatches"] == []       # S's window opens at 2200
+        body = engine.tick(2200)[1]
+        if moved:
+            assert body["dispatches"] == [{"courier_id": "c2", "order_id": s}]
+            assert engine.policy.plans == {"c1": [td(x)], "c2": [tp(s), td(s)]}
+            assert engine.policy.to_state()["replaced"] == [s]
+        else:
+            assert body["dispatches"] == []
+            assert engine.policy.plans == {"c1": [td(x), tp(s), td(s)], "c2": []}
+        plans = copy.deepcopy(engine.policy.plans)
+        engine.tick(2260)                                    # at most once: nothing moves again
+        assert engine.policy.plans == plans
+
+
+def test_replan_scheduled_stage4_skips_offline_couriers_and_cancelled_orders():
+    # The same day with c2 offline before S's window opens: no move; and a cancelled S is
+    # never a candidate.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 60)}, {"c1": (0, 0), "c2": (5, 0)}),
+                       {"c2": (0, 30000)})
+    engine = Engine(seed, policy="replan-scheduled")
+    s = place(engine, "r1", xy(10, 0), 4000, 0, scheduled_for=4000)[1]["order"]["order_id"]
+    owner = next(c for c, plan in engine.policy.plans.items() if (s, "pickup") in plan)
+    other = "c2" if owner == "c1" else "c1"
+    assert engine.report(other, "offline", None, 100)[0] == 200
+    body = engine.tick(2200)[1]
+    assert (s, "pickup") in engine.policy.plans[owner] and body["dispatches"] in (
+        [], [{"courier_id": owner, "order_id": s}])
+    engine = Engine(seed, policy="replan-scheduled")
+    s = place(engine, "r1", xy(10, 0), 4000, 0, scheduled_for=4000)[1]["order"]["order_id"]
+    assert engine.cancel_order(s, 100)[0] == 200
+    assert engine.tick(2200)[1]["dispatches"] == []
+    assert engine.policy.to_state()["replaced"] == []
 
