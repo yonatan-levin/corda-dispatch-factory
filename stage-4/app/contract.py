@@ -1,4 +1,4 @@
-"""Request contract for the Dispatch HTTP service (stage 3).
+"""Request contract for the Dispatch HTTP service (stage 4).
 
 Everything here is pure: JSON parsing, body and query validation, the caller
 permission table and the signing of exported state documents. The HTTP layer
@@ -11,8 +11,10 @@ import hmac
 import json
 import re
 
-ORDER_STATUSES = ("placed", "dispatched", "picked_up", "delivered")
-REPORT_EVENTS = ("picked_up", "delivered")
+ORDER_STATUSES = ("placed", "dispatched", "picked_up", "delivered", "cancelled")
+# Stop reports carry an order_id; `offline` (stage 4) must not; `undo` (stage 4) must.
+STOP_EVENTS = ("picked_up", "second_picked_up", "delivered")
+REPORT_EVENTS = STOP_EVENTS + ("offline", "undo")
 COORD_MAX = 399
 PRICE_MIN = 1000
 PRICE_MAX = 100000
@@ -34,17 +36,19 @@ def default_traffic():
 
 # Constant signing keys: export documents are only meant to round-trip through
 # this service, so a fixed key is enough to reject documents it did not produce.
-EXPORT_FORMAT = "dispatch-state-export/stage-3/v1"
-_EXPORT_KEY = b"dispatch-stage-3/export-signing-key/5e08b1d2f7a94c36"
-# Documents exported by the frozen services of earlier stages (stage-1/ and
-# stage-2/app/contract.py) are accepted for the upgrade: same document shape,
+EXPORT_FORMAT = "dispatch-state-export/stage-4/v1"
+_EXPORT_KEY = b"dispatch-stage-4/export-signing-key/efc68b44e210f01a"
+# Documents exported by the frozen services of earlier stages (stage-1/, stage-2/ and
+# stage-3/app/contract.py) are accepted for the upgrade: same document shape,
 # each stage's marker under that stage's key only.
+STAGE3_EXPORT_FORMAT = "dispatch-state-export/stage-3/v1"
+_STAGE3_EXPORT_KEY = b"dispatch-stage-3/export-signing-key/5e08b1d2f7a94c36"
 STAGE2_EXPORT_FORMAT = "dispatch-state-export/stage-2/v1"
 _STAGE2_EXPORT_KEY = b"dispatch-stage-2/export-signing-key/c41d7e93a05b8f26"
 STAGE1_EXPORT_FORMAT = "dispatch-state-export/stage-1/v1"
 _STAGE1_EXPORT_KEY = b"dispatch-stage-1/export-signing-key/7f3a9c0e5b2d4861"
-_EXPORT_KEYS = {EXPORT_FORMAT: _EXPORT_KEY, STAGE2_EXPORT_FORMAT: _STAGE2_EXPORT_KEY,
-                STAGE1_EXPORT_FORMAT: _STAGE1_EXPORT_KEY}
+_EXPORT_KEYS = {EXPORT_FORMAT: _EXPORT_KEY, STAGE3_EXPORT_FORMAT: _STAGE3_EXPORT_KEY,
+                STAGE2_EXPORT_FORMAT: _STAGE2_EXPORT_KEY, STAGE1_EXPORT_FORMAT: _STAGE1_EXPORT_KEY}
 
 
 class ValidationError(Exception):
@@ -244,9 +248,9 @@ def validate_reset(body):
 
 def validate_stored_seed(seed):
     """The seed of an export document, from this stage or an earlier one, checked and brought
-    to the stage-3 shape by validate_reset: an earlier stage's seed has no traffic (20 s per
-    block all day), no shifts and, from stage 1, no capacity (1). A clean stage-3 seed stores
-    a courier without a shift as "shift": null, which a reset body cannot carry."""
+    to the current shape by validate_reset: an earlier stage's seed has no traffic (20 s per
+    block all day), no shifts and, from stage 1, no capacity (1). A clean stage-3 or stage-4
+    seed stores a courier without a shift as "shift": null, which a reset body cannot carry."""
     if type(seed) is dict and type(seed.get("couriers")) is list:
         couriers = []
         for c in seed["couriers"]:
@@ -263,8 +267,11 @@ def validate_stored_seed(seed):
 def validate_order(body, prep_seconds):
     """POST /orders. prep_seconds: {restaurant_id: prep_seconds} of the known restaurants.
     `scheduled_for` (stage 3) is optional; when present it is an integer no earlier than
-    at + the restaurant's prep_seconds. Returns the call with scheduled_for (None when absent)."""
-    _object(body, "body", ("restaurant_id", "dropoff", "price", "at"), ("scheduled_for",))
+    at + the first restaurant's prep_seconds. `second_restaurant_id` (stage 4, L6) is optional;
+    when present it is a string naming a known restaurant other than restaurant_id. Returns the
+    call with scheduled_for and second_restaurant_id (None when absent)."""
+    _object(body, "body", ("restaurant_id", "dropoff", "price", "at"),
+            ("scheduled_for", "second_restaurant_id"))
     rid = _string(body["restaurant_id"], "restaurant_id", allow_empty=True)
     dropoff = _location(body["dropoff"], "dropoff")
     price = _int_range(body["price"], "price", PRICE_MIN, PRICE_MAX)
@@ -272,23 +279,46 @@ def validate_order(body, prep_seconds):
     scheduled_for = None
     if "scheduled_for" in body:
         scheduled_for = _int_range(body["scheduled_for"], "scheduled_for")
+    second = None
+    if "second_restaurant_id" in body:
+        second = _string(body["second_restaurant_id"], "second_restaurant_id", allow_empty=True)
     if rid not in prep_seconds:
         raise ValidationError("restaurant_id %r is not a known restaurant" % rid)
+    if second is not None:
+        if second not in prep_seconds:
+            raise ValidationError("second_restaurant_id %r is not a known restaurant" % second)
+        if second == rid:
+            raise ValidationError("second_restaurant_id must differ from restaurant_id")
     if scheduled_for is not None and scheduled_for < at + prep_seconds[rid]:
         raise ValidationError("scheduled_for must be at least at + the restaurant's prep_seconds (%d)"
                               % (at + prep_seconds[rid]))
     return {"restaurant_id": rid, "dropoff": dropoff, "price": price, "at": at,
-            "scheduled_for": scheduled_for}
+            "scheduled_for": scheduled_for, "second_restaurant_id": second}
 
 
 def validate_report(body):
-    _object(body, "body", ("event", "order_id", "at"))
+    """A courier's report. Stop events (picked_up, second_picked_up, delivered) and `undo` need
+    an order_id; `offline` must not carry one (L3, L4). Returns order_id None for offline."""
+    _object(body, "body", ("event", "at"), ("order_id",))
     event = _string(body["event"], "event", allow_empty=True)
     if event not in REPORT_EVENTS:
         raise ValidationError("event must be one of %s" % ", ".join(REPORT_EVENTS))
-    order_id = _string(body["order_id"], "order_id", allow_empty=True)
+    if event == "offline":
+        if "order_id" in body:
+            raise ValidationError("an offline report has no order_id")
+        order_id = None
+    else:
+        if "order_id" not in body:
+            raise ValidationError("body is missing the field 'order_id'")
+        order_id = _string(body["order_id"], "order_id", allow_empty=True)
     at = _at(body["at"])
     return {"event": event, "order_id": order_id, "at": at}
+
+
+def validate_cancel(body):
+    """POST /orders/{id}/cancel (stage 4, L1): exactly {"at"}."""
+    _object(body, "body", ("at",))
+    return {"at": _at(body["at"])}
 
 
 def validate_tick(body):
@@ -410,8 +440,8 @@ def open_export(doc):
     """Check an import document's marker and signature.
 
     Returns (format, payload); the format is EXPORT_FORMAT (this service),
-    STAGE2_EXPORT_FORMAT or STAGE1_EXPORT_FORMAT (the frozen services of the
-    earlier stages), each checked under its own key only."""
+    STAGE3_EXPORT_FORMAT, STAGE2_EXPORT_FORMAT or STAGE1_EXPORT_FORMAT (the frozen
+    services of the earlier stages), each checked under its own key only."""
     _object(doc, "body", ("format", "mac", "payload"))
     fmt = doc["format"]
     if type(fmt) is not str or fmt not in _EXPORT_KEYS:

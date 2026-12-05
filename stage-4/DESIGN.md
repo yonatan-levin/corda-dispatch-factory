@@ -1,11 +1,37 @@
-# Dispatch stage 3 — service design notes
+# Dispatch stage 4 — service design notes
 
 The service is split in two: a deterministic engine (`app/engine.py`, `app/policy.py`,
 `app/rules.py`: orders, couriers with capacity, shifts and routes, traffic, the dispatch
-policy, shared travel pay, late reports, delivery estimates, the summary and reading the
-past) and the HTTP service around it (`app/server.py`, `app/contract.py`, `app/store.py`,
-`app/console.html`). This note covers the HTTP service; stages 3 and 2 changed it in the
+policy, shared travel pay, late reports, delivery estimates, cancellations, couriers going
+offline, undone reports, two-restaurant orders, the summary and reading the past) and the
+HTTP service around it (`app/server.py`, `app/contract.py`, `app/store.py`,
+`app/console.html`). This note covers the HTTP service; stages 4, 3 and 2 changed it in the
 places listed first. The engine and the policy are described in [`ENGINE.md`](ENGINE.md).
+
+## What stage 4 changed in the HTTP service
+
+- `POST /orders/{order_id}/cancel` (customer only; ops and courier tokens are `403`). Checks,
+  in order (L1): token (401), permission (403), the path id — unknown, or another customer's
+  order — (404, before the body and the `Idempotency-Key`), the body: exactly `{"at"}` and the
+  `Idempotency-Key` (422), the repeated key (§10), then `stale_time` and `too_late`, which the
+  engine decides. The call is journalled as the op `cancel`.
+- Reports accept `second_picked_up`, `offline` and `undo`. The body is checked by event: a
+  stop event or `undo` needs an `order_id` string, an `offline` report must not carry the key
+  at all (422). Everything after the repeated key (`stale_time`, `wrong_state`,
+  `wrong_order`, `not_ready`, in the order L3/L4 fix) is the engine's.
+- `POST /orders` accepts an optional `second_restaurant_id`: a string naming a known
+  restaurant other than `restaurant_id`; anything else (unknown, equal, `null`, not a
+  string) is `422`, checked with the rest of the body, so before the repeated key (L6). The
+  `scheduled_for` bound still uses the first restaurant's `prep_seconds`.
+- `GET /orders?status=cancelled`. The order objects carry `cancelled_at`,
+  `second_restaurant_id`, `second_ready_at` and `second_picked_up_at`, the courier records
+  `offline`, the summary `cancelled`, the ledger entries `second_restaurant_id` and
+  `second_restaurant`; the engine produces them and the server passes them through.
+- `POST /_test/import` also accepts the frozen stage-3 service's export (see State transfer);
+  the export is in the stage-4 format, `dispatch-state-export/stage-4/v1`, with its own key.
+- The console shows cancellations, couriers that went offline and second pickups (see
+  Console).
+- The default policy is `reference`, the stage-4 starting policy (L12).
 
 ## What stage 3 changed in the HTTP service
 
@@ -29,8 +55,8 @@ places listed first. The engine and the policy are described in [`ENGINE.md`](EN
 - `POST /_test/import` accepts the exports of the stage-1, stage-2 and stage-3 services
   (see State transfer).
 - The console shows each courier's shift (see Console).
-- The default dispatch policy is `replan-scheduled` (S3-E1, kept by the stage-3 measure);
-  `DISPATCH_POLICY=reference` selects the starting policy (`app/policy.py`).
+- Stage 3's default dispatch policy was `replan-scheduled` (S3-E1, kept by the stage-3
+  measure); stage 4 starts again from its own `reference` (L12).
 
 Readings the team agreed for stage 3 (checks/stage-3/review/step1-interpretations.md):
 - `"traffic": null`, an empty list or a bool is 422; so is a courier `shift` that is null,
@@ -129,10 +155,24 @@ requests, one at a time): p50 1.7 ms, max 23 ms per request; kill -9 restart to 
 
 `GET /_test/export` returns `{"format", "mac", "payload"}`. The payload holds the reset
 seed (restaurants, couriers with capacity and shift, customers, tokens, traffic), the
-engine state (`Engine.to_state()`, version 3) and the idempotency records. `mac` is
+engine state (`Engine.to_state()`, version 4) and the idempotency records. `mac` is
 HMAC-SHA256 under a constant key over the canonical JSON of the payload (sorted keys,
-compact), so the document survives a client's JSON round trip. The stage-3 marker is
-`dispatch-state-export/stage-3/v1` with its own key.
+compact), so the document survives a client's JSON round trip. The stage-4 marker is
+`dispatch-state-export/stage-4/v1` with its own key.
+
+**Upgrade from stage 3 (stage 4).** `POST /_test/import` accepts the documents of all four
+stages, each marker only under its own key: `dispatch-state-export/stage-1/v1`, `/stage-2/v1`,
+`/stage-3/v1` (the frozen services' keys) and stage 4's own (L9). The engine converts the
+engine state (`Engine.from_state` reads versions 1 to 4 and writes 4): nothing is cancelled,
+no order has a second restaurant, no courier is offline and an order's dispatch history is
+its current dispatch. A converted state whose stored policy name is not a stage-4 policy (the
+frozen stage-3 service's default, `replan-scheduled`) continues under the stage-4 default with
+its plans (the L9 amendment); a version-4 state keeps its policy name strictly. Stored
+responses repeat byte-exact, without the stage-4 fields. `test_upgrade_from_a_stage3_export`
+plays a day on the frozen `../stage-3` (with its own test model and its own default policy)
+in a subprocess, imports its export, repeats every stored response, checks the day as stage 3
+left it, plays the rest in stage 4 with cancellations, offline couriers, undone reports and
+two-restaurant orders, then exports, re-imports and restarts.
 
 **Upgrade from stage 2 (stage 3).** `POST /_test/import` accepts the documents of all three
 stages, each marker only under its own key: `dispatch-state-export/stage-1/v1`,
@@ -194,6 +234,10 @@ filter; only the latest read may render. Summary values are printed as plain dec
 integers, a load as `held/capacity`, a route as `pickup o4 > dropoff o4`, a shift as
 `3600-28800` (seconds of the day, with the clock times beside it; empty, shown as a dash,
 for a courier on shift all day). The orders table also shows each order's delivery
-estimate (`eta`, marked when it is past `promised_by`) and marks scheduled orders. On screens
+estimate (`eta`, marked when it is past `promised_by`) and marks scheduled orders. Stage 4:
+the status filter has a sixth option, `cancelled`; a second pickup reads `second_pickup o4`
+in a route; `summary-cancelled` shows the summary's `cancelled` (a fifth summary card); a
+courier that went offline carries an `offline` badge next to its status, a cancelled order
+its cancellation time, and a two-restaurant order both restaurants. On screens
 narrower than 640 px the tables become compact cards. `tests/test_console.py` drives the
 page in Chromium (Playwright) against the API's own answers.

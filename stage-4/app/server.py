@@ -1,4 +1,4 @@
-"""HTTP service for Dispatch stage 3.
+"""HTTP service for Dispatch stage 4.
 
 App.handle(method, path_with_query, headers, body_bytes) -> (status, headers, body)
 is the whole request pipeline; the socket server below only moves bytes. Build an
@@ -76,6 +76,8 @@ def _route(path):
             return "orders", ("GET", "POST"), None
         if n == 2:
             return "order", ("GET",), parts[1]
+        if n == 3 and parts[2] == "cancel":
+            return "cancel", ("POST",), parts[1]
     elif head == "couriers":
         if n == 1:
             return "couriers", ("GET",), None
@@ -98,6 +100,8 @@ def _allowed(route, method, caller, path_id):
         return kind == ("customer" if method == "POST" else "ops")
     if route == "order":
         return kind in ("customer", "ops")
+    if route == "cancel":
+        return kind == "customer"   # L1: ops and courier tokens are 403
     if route == "courier":
         return kind == "ops" or (kind == "courier" and ident == path_id)
     if route == "reports":
@@ -180,11 +184,14 @@ class App:
         if op == "order":
             return engine.place_order(a["customer_id"], a["restaurant_id"],
                                       a["dropoff"], a["price"], a["at"],
-                                      scheduled_for=a.get("scheduled_for"))
+                                      scheduled_for=a.get("scheduled_for"),
+                                      second_restaurant_id=a.get("second_restaurant_id"))
         if op == "report":
             return engine.report(a["courier_id"], a["event"], a["order_id"], a["at"])
         if op == "tick":
             return engine.tick(a["at"])
+        if op == "cancel":
+            return engine.cancel_order(a["order_id"], a["at"])
         raise ValueError("unknown journal op %r" % op)
 
     def _engine_state_bytes(self):
@@ -315,16 +322,28 @@ class App:
     # ------------------------------------------------------- mutations ----
 
     def _mutate(self, route, caller, path, path_id, hdr, body):
+        if route == "cancel":
+            # L1: the path id (unknown, or another customer's order: 404) comes before the
+            # body and the Idempotency-Key (422).
+            owner = self.engine.order_owner(path_id)
+            if owner is None or owner != caller[1]:
+                return _error(404, "not_found", "no such order")
         key = C.validate_idempotency_key(hdr.get("idempotency-key"))
         doc = C.parse_json(body)
         if route == "orders":
-            # scheduled_for is checked here, with the body (J4): before the repeated key and
-            # before stale_time, which the engine decides.
+            # scheduled_for and second_restaurant_id are checked here, with the body (J4, L6):
+            # before the repeated key and before stale_time, which the engine decides.
             v = C.validate_order(doc, self.prep_seconds)
             op = "order"
             args = {"customer_id": caller[1], "restaurant_id": v["restaurant_id"],
                     "dropoff": v["dropoff"], "price": v["price"], "at": v["at"],
-                    "scheduled_for": v["scheduled_for"]}
+                    "scheduled_for": v["scheduled_for"],
+                    "second_restaurant_id": v["second_restaurant_id"]}
+        elif route == "cancel":
+            # stale_time, then too_late: decided by the engine after the repeated key (L1).
+            v = C.validate_cancel(doc)
+            op = "cancel"
+            args = {"customer_id": caller[1], "order_id": path_id, "at": v["at"]}
         elif route == "reports":
             v = C.validate_report(doc)
             op = "report"
@@ -405,11 +424,11 @@ class App:
         return 200, JSON_HEADERS, doc
 
     def _import(self, body):
-        """Import a document exported by this service or by the frozen stage-1 or
-        stage-2 service, each marker checked under its own key. The seed of an earlier
-        stage gets stage 3's defaults (validate_stored_seed: 20 s per block all day,
+        """Import a document exported by this service or by the frozen stage-1, stage-2
+        or stage-3 service, each marker checked under its own key (L9). The seed of an
+        earlier stage gets the defaults (validate_stored_seed: 20 s per block all day,
         no shifts); its engine state is converted by the engine (from_state accepts
-        versions 1, 2 and 3). Idempotency records are kept byte-exact, so a response
+        versions 1 to 4). Idempotency records are kept byte-exact, so a response
         of an earlier stage repeats exactly as it was; the body comparison (path and
         canonical-body digest) is computed the same way in every stage. The durable
         base holds the converted state, so recovery never converts again."""
@@ -482,7 +501,7 @@ def handle(method, path_with_query, headers, body_bytes):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
-    server_version = "dispatch/3"
+    server_version = "dispatch/4"
     sys_version = ""
     timeout = 600
 

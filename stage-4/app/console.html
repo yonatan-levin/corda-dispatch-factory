@@ -91,7 +91,7 @@ button[aria-busy=true] .spin { display: inline-block; }
 .intro p { margin: 0 auto; max-width: 460px; }
 #day { margin-top: 18px; transition: opacity .15s; }
 #day[aria-busy=true] { opacity: .55; }
-.summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
 .card { padding: 14px 16px; }
 .card .k { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
 .card .v { font-size: 26px; font-weight: 700; letter-spacing: -.02em; margin-top: 2px; font-variant-numeric: tabular-nums; }
@@ -121,6 +121,8 @@ tbody tr:hover { background: var(--accent-soft); }
 .badge.s-to_pickup, .badge.s-dispatched { background: var(--pick-soft); color: var(--pick); }
 .badge.s-to_dropoff, .badge.s-picked_up { background: var(--drop-soft); color: var(--drop); }
 .badge.s-delivered { background: var(--done-soft); color: var(--done); }
+.badge.s-cancelled, .badge.s-offline { background: var(--danger-soft); color: var(--danger); }
+.badge + .badge { margin-left: 6px; }
 .load { font-weight: 600; }
 .meter { display: inline-block; margin-left: 8px; vertical-align: middle; white-space: nowrap; }
 .meter i { display: inline-block; width: 9px; height: 9px; margin-right: 3px; border-radius: 2px; background: var(--line); }
@@ -134,7 +136,7 @@ td.late { color: var(--danger); font-weight: 600; }
   display: inline; padding: 1px 7px; border-radius: 6px; background: var(--idle-soft);
   font-size: 13px; white-space: nowrap; box-decoration-break: clone; -webkit-box-decoration-break: clone;
 }
-.stop.a-pickup { background: var(--pick-soft); }
+.stop.a-pickup, .stop.a-second_pickup { background: var(--pick-soft); }
 .stop.a-dropoff { background: var(--drop-soft); }
 .sep { color: var(--muted); }
 .empty { padding: 22px 16px; color: var(--muted); text-align: center; }
@@ -146,6 +148,7 @@ td.late { color: var(--danger); font-weight: 600; }
   form.controls { grid-template-columns: 1fr 1fr; }
   form.controls .tokenfield, form.controls .filterfield { grid-column: 1 / -1; }
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .summary .card:last-child { grid-column: 1 / -1; }
 }
 @media (max-width: 640px) {
   .wrap { padding: 14px 12px 36px; }
@@ -199,6 +202,7 @@ td.late { color: var(--danger); font-weight: 600; }
         <option value="dispatched">Dispatched</option>
         <option value="picked_up">Picked up</option>
         <option value="delivered">Delivered</option>
+        <option value="cancelled">Cancelled</option>
       </select>
     </label>
   </form>
@@ -311,13 +315,15 @@ td.late { color: var(--danger); font-weight: 600; }
 
   function renderCouriers(list) {
     var sec = el("section", { "class": "section panel", "aria-labelledby": "couriers-title" });
-    var counts = { idle: 0, to_pickup: 0, to_dropoff: 0 }, held = 0, cap = 0;
+    var counts = { idle: 0, to_pickup: 0, to_dropoff: 0 }, held = 0, cap = 0, off = 0;
     list.forEach(function (c) {
       counts[c.status] = (counts[c.status] || 0) + 1;
       held += (c.order_ids || []).length; cap += c.capacity || 0;
+      if (c.offline === true) off += 1;
     });
     var head = sectionHead("Couriers", list.length + " couriers · " + counts.idle + " idle · " +
-      counts.to_pickup + " to pickup · " + counts.to_dropoff + " to dropoff · carrying " + held + " of " + cap);
+      counts.to_pickup + " to pickup · " + counts.to_dropoff + " to dropoff · carrying " + held + " of " + cap +
+      (off ? " · " + off + " offline" : ""));
     head.firstChild.id = "couriers-title";
     sec.appendChild(head);
     var wrap = el("div", { "class": "tablewrap" });
@@ -333,6 +339,8 @@ td.late { color: var(--danger); font-weight: 600; }
       tr.appendChild(el("th", { scope: "row", "class": "mono" }, id));
       var st = el("td", { "data-label": "Status", "class": "lead" });
       st.appendChild(el("span", { "class": "badge s-" + c.status, "data-testid": "courier-" + id + "-status" }, c.status));
+      // Stage 4: a courier that went offline finishes the orders it kept and takes no new ones.
+      if (c.offline === true) st.appendChild(el("span", { "class": "badge s-offline" }, "offline"));
       tr.appendChild(st);
       // Shift: "start-end" in seconds of the day, empty (shown as a dash) when the courier
       // works all day; the clock times follow outside the tested text.
@@ -387,12 +395,15 @@ td.late { color: var(--danger); font-weight: 600; }
       tr.appendChild(el("th", { scope: "row", "class": "mono" }, id));
       var st = el("td", { "data-label": "Status", "class": "lead" });
       st.appendChild(el("span", { "class": "badge s-" + o.status, "data-testid": "order-" + id + "-status" }, o.status));
+      if (typeof o.cancelled_at === "number") st.appendChild(el("span", { "class": "sub" }, "at " + clock(o.cancelled_at)));
       tr.appendChild(st);
       var cr = el("td", { "data-label": "Courier", "class": "half" });
       cr.appendChild(el("span", { "class": "mono opt", "data-testid": "order-" + id + "-courier" },
                         o.courier_id === null || o.courier_id === undefined ? "" : o.courier_id));
       tr.appendChild(cr);
-      tr.appendChild(el("td", { "data-label": "Restaurant", "class": "mono half" }, o.restaurant_id));
+      // Stage 4: an order from two restaurants shows both.
+      tr.appendChild(el("td", { "data-label": "Restaurant", "class": "mono half" },
+                        o.restaurant_id + (o.second_restaurant_id ? " + " + o.second_restaurant_id : "")));
       tr.appendChild(el("td", { "data-label": "Price", "class": "num half" },
                         typeof o.price === "number" ? shekels(o.price) : ""));
       var pr = el("td", { "data-label": "Promised by", "class": "num half" },
@@ -421,6 +432,9 @@ td.late { color: var(--danger); font-weight: 600; }
     grid.appendChild(summaryCard("Accepted", "summary-accepted", summary.accepted, "orders placed and accepted"));
     grid.appendChild(summaryCard("Delivered", "summary-delivered", summary.delivered,
       summary.accepted ? Math.round(100 * summary.delivered / summary.accepted) + "% of accepted" : "no orders yet"));
+    grid.appendChild(summaryCard("Cancelled", "summary-cancelled", summary.cancelled,
+      summary.accepted ? Math.round(100 * (summary.cancelled || 0) / summary.accepted) + "% of accepted"
+                       : "by customers"));
     grid.appendChild(summaryCard("Value", "summary-value", summary.value,
       "agorot · " + (typeof summary.value === "number" ? shekels(summary.value) : "")));
     frag.appendChild(grid);

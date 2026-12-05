@@ -1,17 +1,19 @@
 """Browser check of the operations console (GET /console), with Playwright.
 
 Starts the service in-process on a free local port (or uses DISPATCH_URL),
-plays part of a stage-2 day through the API so that couriers carry several
-orders and the orders have several statuses, then drives the page in Chromium:
-nothing shown before Open, bad tokens, Open, the status filter, Refresh keeping
-the token and the filter, and a narrow screen. Every request the page makes
-must go to the service itself.
+plays part of a stage-4 day through the API so that couriers carry several
+orders, the orders have every status (cancelled included), some couriers have
+shifts or went offline and a route shows a second pickup, then drives the page in
+Chromium: nothing shown before Open, bad tokens, Open, the status filter (six
+options), summary-cancelled, Refresh keeping the token and the filter, and a narrow
+screen. Every request the page makes must go to the service itself.
 
-Run: python -m pytest stage-2/tests/test_console.py
+Run: python -m pytest stage-4/tests/test_console.py
 Screenshots go to DISPATCH_EVIDENCE_DIR when it is set.
 """
 
 import os
+import re
 import threading
 
 import pytest
@@ -49,9 +51,10 @@ def service():
 def day(service):
     svc = T.Svc(T.Http(service))
     # stage 3: traffic, shifts for some couriers (the shift cell with and without one),
-    # scheduled orders
+    # scheduled orders; stage 4: cancellations, couriers going offline, undone reports and
+    # two-restaurant orders
     seed, plan, _ = T.make_day(21, restaurants=6, couriers=7, customers=5, orders=150,
-                               span=2 * 3600, area=50, stage3=True)
+                               span=2 * 3600, area=50, stage4=True)
     # courier ids whose string order differs from their numeric order
     for i, c in enumerate(seed["couriers"]):
         c["courier_id"] = "c%d" % (5 * i + 1)
@@ -59,13 +62,23 @@ def day(service):
     tokens = {c["courier_id"]: c["token"] for c in seed["couriers"]}
     svc.reset(seed)
     fleet = T.Fleet(seed)
-    sim = T.Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60), verify_every=0)
+    sim = T.Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60), verify_every=0,
+                **T.stage4_events(seed, 21, 2 * 3600))
     sim.run(until=4500)
+
+    def second_pickup_shown():
+        return any(s["action"] == "second_pickup" for c in svc.get("/couriers")[1]["couriers"]
+                   for s in c["route"])
+
+    while not second_pickup_shown() and sim.heap:    # stop where a route shows a second pickup
+        sim.run(until=sim.heap[0][0])
+    assert second_pickup_shown(), "scenario: a route with a second pickup"
     assert svc.get("/orders")[1]["has_more"], "scenario: more than 50 orders"
     assert any(len(c["order_ids"]) > 1 for c in svc.get("/couriers")[1]["couriers"]) \
         or fleet.max_held > 1, "scenario: a courier carried several orders"
     shifts = [c["shift"] for c in svc.get("/couriers")[1]["couriers"]]
     assert None in shifts and any(shifts), "scenario: couriers with and without a shift"
+    assert svc.get("/summary")[1]["cancelled"] > 0, "scenario: cancelled orders"
     return svc, sim, seed
 
 
@@ -131,7 +144,7 @@ def check_day(page, svc, status=""):
     """Every testid of the spec's table against the API."""
     assert no_error_shown(page)
     s = svc.get("/summary")[1]
-    for f in ("at", "accepted", "delivered", "value"):
+    for f in ("at", "accepted", "delivered", "cancelled", "value"):
         assert tid(page, "summary-" + f).inner_text() == str(s[f]), f
     couriers = svc.get("/couriers")[1]["couriers"]
     rows = page.locator('[data-testid="couriers"] > *')
@@ -171,7 +184,8 @@ def test_nothing_is_shown_before_open(page, day):
     assert page.locator(DAY_PARTS).count() == 0
     assert no_error_shown(page)
     assert tid(page, "orders-status").locator("option").evaluate_all(
-        "os => os.map(o => o.value)") == ["", "placed", "dispatched", "picked_up", "delivered"]
+        "os => os.map(o => o.value)") == ["", "placed", "dispatched", "picked_up", "delivered",
+                                          "cancelled"]
     shot(page, "console-1-not-opened.png")
     tid(page, "console-refresh").click()
     tid(page, "orders-status").select_option("delivered")
@@ -199,11 +213,18 @@ def test_open_shows_the_day_and_the_filter_chooses_orders(page, day):
     assert check_day(page, svc) == 50
     shot(page, "console-3-opened.png")
     shown = {}
-    for status in ("placed", "dispatched", "picked_up", "delivered", ""):
+    # a route with a second pickup reads "second_pickup o4" (check_day compares every route)
+    routes = " ".join(tid(page, "courier-%s-route" % c["courier_id"]).inner_text()
+                      for c in svc.get("/couriers")[1]["couriers"])
+    assert re.search(r"\bsecond_pickup \S+", routes), routes
+    for status in ("placed", "dispatched", "picked_up", "delivered", "cancelled", ""):
         tid(page, "orders-status").select_option(status)
         wait_rendered(page, svc, status)
         shown[status] = check_day(page, svc, status)
-    assert shown["delivered"] and shown["dispatched"] + shown["picked_up"]
+    assert shown["delivered"] and shown["dispatched"] + shown["picked_up"] and shown["cancelled"]
+    tid(page, "orders-status").select_option("cancelled")
+    wait_rendered(page, svc, "cancelled")
+    shot(page, "console-4-cancelled.png")
     tid(page, "orders-status").select_option("picked_up")
     wait_rendered(page, svc, "picked_up")
     shot(page, "console-4-filtered.png")
@@ -256,7 +277,8 @@ def test_a_day_without_orders_reads_clearly(browser):
             assert tid(page, "courier-%s-route" % c["courier_id"]).text_content() == ""
         expect(page.get_by_text("No orders yet.")).to_be_visible()
         shot(page, "console-5-empty-day.png")
-        for status in ("placed", "dispatched", "picked_up", "delivered"):
+        assert tid(page, "summary-cancelled").inner_text() == "0"
+        for status in ("placed", "dispatched", "picked_up", "delivered", "cancelled"):
             tid(page, "orders-status").select_option(status)
             wait_rendered(page, svc, status)
             assert page.locator('[data-testid="orders"] > *').count() == 0
