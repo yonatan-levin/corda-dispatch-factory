@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dispatch · Operations console</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --bg: #f4f6f9; --panel: #ffffff; --ink: #18202c; --muted: #5d6878; --line: #e1e6ee;
+  --accent: #2456d6; --accent-ink: #ffffff; --accent-soft: #e8eefc;
+  --danger: #b4232f; --danger-soft: #fdecee; --warn-soft: #fff6e0; --warn: #8a5a00;
+  --idle: #6b7686; --idle-soft: #eef1f5; --pick: #9a5b00; --pick-soft: #fff1d6;
+  --drop: #1d4fbf; --drop-soft: #e5edff; --done: #1d7a43; --done-soft: #e3f5ea;
+  --radius: 10px; --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .08);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f141b; --panel: #171e27; --ink: #e6ebf2; --muted: #9aa6b6; --line: #273141;
+    --accent: #5b8cff; --accent-ink: #0b1220; --accent-soft: #1d2a45;
+    --danger: #ff7b86; --danger-soft: #3a1a1f; --warn-soft: #33290f; --warn: #f2c25c;
+    --idle: #a3adbb; --idle-soft: #232c38; --pick: #f2b552; --pick-soft: #3a2c12;
+    --drop: #86a8ff; --drop-soft: #1c2a4a; --done: #63d290; --done-soft: #15301f;
+    --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.wrap { max-width: 1180px; margin: 0 auto; padding: 20px 20px 48px; }
+header.top { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+.mark {
+  width: 34px; height: 34px; border-radius: 9px; background: var(--accent); flex: none;
+  display: grid; place-items: center; color: var(--accent-ink); font-weight: 700; font-size: 17px;
+}
+.brand h1 { margin: 0; font-size: 19px; letter-spacing: -.01em; }
+.brand p { margin: 0; color: var(--muted); font-size: 13px; }
+.panel {
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+form.controls {
+  display: grid; grid-template-columns: minmax(220px, 1fr) auto auto minmax(170px, 220px);
+  gap: 12px; align-items: end; padding: 16px;
+}
+label.field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); font-weight: 600; }
+input, select, button { font: inherit; }
+input[type=text], select {
+  height: 40px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); color: var(--ink); min-width: 0; width: 100%;
+}
+input[type=text] { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+input:focus-visible, select:focus-visible, button:focus-visible {
+  outline: 3px solid var(--accent-soft); outline-offset: 1px; border-color: var(--accent);
+}
+button {
+  height: 40px; padding: 0 16px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--ink); font-weight: 600; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; white-space: nowrap;
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button:hover { filter: brightness(.97); }
+button[aria-busy=true] .spin { display: inline-block; }
+.spin {
+  display: none; width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 2s; } }
+.statusline {
+  display: flex; align-items: center; gap: 8px; margin: 12px 2px 0; color: var(--muted); font-size: 13px;
+  min-height: 20px;
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); flex: none; }
+.statusline[data-state=loaded] .dot { background: var(--done); }
+.statusline[data-state=busy] .dot { background: var(--pick); }
+.statusline[data-state=error] .dot { background: var(--danger); }
+.alert {
+  margin-top: 12px; padding: 12px 14px; border-radius: var(--radius); font-size: 14px;
+  border: 1px solid transparent;
+}
+.alert strong { display: block; margin-bottom: 2px; }
+.alert.error { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
+.alert.notice { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+.alert[hidden] { display: none; }
+.intro { margin-top: 18px; padding: 36px 24px; text-align: center; color: var(--muted); }
+.intro h2 { margin: 0 0 6px; color: var(--ink); font-size: 17px; }
+.intro p { margin: 0 auto; max-width: 460px; }
+#day { margin-top: 18px; transition: opacity .15s; }
+#day[aria-busy=true] { opacity: .55; }
+.summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.card { padding: 14px 16px; }
+.card .k { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; }
+.card .v { font-size: 26px; font-weight: 700; letter-spacing: -.02em; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.card .h { font-size: 12.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+.section { margin-top: 18px; }
+.section-head {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding: 14px 16px; border-bottom: 1px solid var(--line);
+}
+.section-head h2 { margin: 0; font-size: 16px; }
+.section-head .meta { color: var(--muted); font-size: 13px; }
+.tablewrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 10px 16px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+thead th {
+  font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
+  font-weight: 600; background: var(--panel); position: sticky; top: 0;
+}
+tbody tr:last-child th, tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--accent-soft); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.badge {
+  display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+  background: var(--idle-soft); color: var(--idle); white-space: nowrap;
+}
+.badge.s-to_pickup, .badge.s-dispatched { background: var(--pick-soft); color: var(--pick); }
+.badge.s-to_dropoff, .badge.s-picked_up { background: var(--drop-soft); color: var(--drop); }
+.badge.s-delivered { background: var(--done-soft); color: var(--done); }
+.load { font-weight: 600; }
+.meter { display: inline-block; margin-left: 8px; vertical-align: middle; white-space: nowrap; }
+.meter i { display: inline-block; width: 9px; height: 9px; margin-right: 3px; border-radius: 2px; background: var(--line); }
+.meter i.on { background: var(--accent); }
+.route { line-height: 1.9; }
+.route:empty::before, .opt:empty::before { content: "—"; color: var(--muted); }
+.sub { display: block; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+table.stack td .sub { display: inline; margin-left: 6px; }
+td.late { color: var(--danger); font-weight: 600; }
+.stop {
+  display: inline; padding: 1px 7px; border-radius: 6px; background: var(--idle-soft);
+  font-size: 13px; white-space: nowrap; box-decoration-break: clone; -webkit-box-decoration-break: clone;
+}
+.stop.a-pickup { background: var(--pick-soft); }
+.stop.a-dropoff { background: var(--drop-soft); }
+.sep { color: var(--muted); }
+.empty { padding: 22px 16px; color: var(--muted); text-align: center; }
+.empty[hidden] { display: none; }
+.foot { margin-top: 18px; color: var(--muted); font-size: 12.5px; text-align: center; }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+@media (max-width: 900px) {
+  form.controls { grid-template-columns: 1fr 1fr; }
+  form.controls .tokenfield, form.controls .filterfield { grid-column: 1 / -1; }
+  .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .wrap { padding: 14px 12px 36px; }
+  .card { padding: 12px 14px; }
+  .card .v { font-size: 22px; }
+  .section-head { padding: 12px 14px; }
+  /* Each row becomes a compact card: id and status on the first line, the rest two by two. */
+  table.stack thead { display: none; }
+  table.stack, table.stack tbody { display: block; width: 100%; }
+  table.stack tr {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px;
+    padding: 11px 14px; border-bottom: 1px solid var(--line);
+  }
+  table.stack tbody tr:last-child { border-bottom: 0; }
+  table.stack th, table.stack td { display: block; border: 0; padding: 0; }
+  table.stack th[scope=row] { flex: 1 0 50%; min-width: 0; font-size: 14.5px; font-weight: 700; overflow-wrap: anywhere; }
+  table.stack td.lead { flex: none; }
+  table.stack td.half { flex: 1 1 40%; min-width: 0; font-size: 13.5px; }
+  table.stack td.full { flex: 1 1 100%; }
+  table.stack td.half[data-label]::before, table.stack td.full[data-label]::before {
+    content: attr(data-label); margin-right: 6px; color: var(--muted);
+    font: 600 11px/1 system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    text-transform: uppercase; letter-spacing: .05em;
+  }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="mark" aria-hidden="true">D</div>
+    <div class="brand">
+      <h1>Dispatch</h1>
+      <p>Operations console</p>
+    </div>
+  </header>
+
+  <form class="controls panel" id="controls" autocomplete="off" novalidate>
+    <label class="field tokenfield">Ops token
+      <input type="text" id="token" data-testid="console-token" placeholder="Paste the ops token"
+             spellcheck="false" autocapitalize="off" autocomplete="off">
+    </label>
+    <button type="submit" class="primary" id="open" data-testid="console-open">
+      <span class="spin" aria-hidden="true"></span>Open</button>
+    <button type="button" id="refresh" data-testid="console-refresh">
+      <span class="spin" aria-hidden="true"></span>Refresh</button>
+    <label class="field filterfield">Orders shown
+      <select id="filter" data-testid="orders-status">
+        <option value="">All statuses</option>
+        <option value="placed">Placed</option>
+        <option value="dispatched">Dispatched</option>
+        <option value="picked_up">Picked up</option>
+        <option value="delivered">Delivered</option>
+      </select>
+    </label>
+  </form>
+
+  <div class="statusline" id="statusline" data-state="idle" role="status" aria-live="polite">
+    <span class="dot" aria-hidden="true"></span><span id="statustext">Not opened yet.</span>
+  </div>
+  <div class="alert error" id="error" data-testid="console-error" role="alert" hidden></div>
+  <div class="alert notice" id="notice" role="alert" hidden></div>
+
+  <section class="intro panel" id="intro">
+    <h2>Open the console to see the day</h2>
+    <p>Enter the operations token and choose <b>Open</b>. The console then shows the summary,
+       every courier with its load and route, and the orders.</p>
+  </section>
+
+  <main id="day" hidden></main>
+
+  <p class="foot">Served by the Dispatch service · reads <span class="mono">/summary</span>,
+     <span class="mono">/couriers</span> and <span class="mono">/orders</span> with your token</p>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var form = $("controls"), tokenEl = $("token"), openBtn = $("open"), refreshBtn = $("refresh"),
+      filterEl = $("filter"), errorEl = $("error"), noticeEl = $("notice"), introEl = $("intro"),
+      dayEl = $("day"), statusLine = $("statusline"), statusText = $("statustext");
+  var opened = false;   // console-open has succeeded at least once
+  var seq = 0;          // only the latest read may render
+
+  function el(tag, attrs, text) {
+    var e = document.createElement(tag);
+    if (attrs) for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) e.setAttribute(k, attrs[k]);
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function setStatus(state, text) { statusLine.setAttribute("data-state", state); statusText.textContent = text; }
+  function setBusy(btn, on) {
+    [openBtn, refreshBtn].forEach(function (b) { b.removeAttribute("aria-busy"); });
+    if (on && btn) btn.setAttribute("aria-busy", "true");
+    if (on) dayEl.setAttribute("aria-busy", "true"); else dayEl.removeAttribute("aria-busy");
+  }
+  function showNotice(text) { noticeEl.textContent = text; noticeEl.hidden = false; }
+  function clearAlerts() { errorEl.hidden = true; errorEl.textContent = ""; noticeEl.hidden = true; noticeEl.textContent = ""; }
+  function clearDay() { while (dayEl.firstChild) dayEl.removeChild(dayEl.firstChild); dayEl.hidden = true; }
+
+  function showAuthError() {
+    // No part of the day is shown with the error.
+    clearDay();
+    noticeEl.hidden = true;
+    errorEl.textContent = "";
+    errorEl.appendChild(el("strong", null, "That token is not the ops token."));
+    errorEl.appendChild(document.createTextNode("Only the operations token can read the day. Check it and choose Open again."));
+    errorEl.hidden = false;
+    introEl.hidden = false;
+    setStatus("error", "Not opened.");
+  }
+
+  function clock(sec) {
+    var s = Math.max(0, Math.floor(sec)), d = Math.floor(s / 86400); s %= 86400;
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    var t = (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r;
+    return d ? "day +" + d + ", " + t : t;
+  }
+  function shekels(agorot) {
+    var neg = agorot < 0, a = Math.abs(agorot);
+    var s = Math.floor(a / 100).toLocaleString("en-US") + "." + ("0" + (a % 100)).slice(-2);
+    return (neg ? "−₪" : "₪") + s;
+  }
+  function plainInt(v) { return typeof v === "number" && isFinite(v) ? String(Math.trunc(v)) : String(v); }
+
+  function api(path, token) {
+    return fetch(path, { headers: { "Authorization": "Bearer " + token, "Accept": "application/json" },
+                         cache: "no-store", credentials: "omit" })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          var body = null; try { body = t ? JSON.parse(t) : null; } catch (e) { body = null; }
+          return { status: r.status, body: body };
+        });
+      });
+  }
+
+  function summaryCard(label, testid, value, hint) {
+    var c = el("div", { "class": "card panel" });
+    c.appendChild(el("div", { "class": "k" }, label));
+    c.appendChild(el("div", { "class": "v", "data-testid": testid }, plainInt(value)));
+    if (hint) c.appendChild(el("div", { "class": "h" }, hint));
+    return c;
+  }
+
+  function sectionHead(title, meta) {
+    var h = el("div", { "class": "section-head" });
+    h.appendChild(el("h2", null, title));
+    h.appendChild(el("span", { "class": "meta" }, meta));
+    return h;
+  }
+
+  function routeNode(cid, stops) {
+    var r = el("span", { "class": "route", "data-testid": "courier-" + cid + "-route" });
+    stops.forEach(function (s, i) {
+      if (i) r.appendChild(el("span", { "class": "sep" }, " > "));
+      var stop = el("span", { "class": "stop a-" + s.action });
+      stop.textContent = s.action + " " + s.order_id;
+      r.appendChild(stop);
+    });
+    return r;
+  }
+
+  function renderCouriers(list) {
+    var sec = el("section", { "class": "section panel", "aria-labelledby": "couriers-title" });
+    var counts = { idle: 0, to_pickup: 0, to_dropoff: 0 }, held = 0, cap = 0;
+    list.forEach(function (c) {
+      counts[c.status] = (counts[c.status] || 0) + 1;
+      held += (c.order_ids || []).length; cap += c.capacity || 0;
+    });
+    var head = sectionHead("Couriers", list.length + " couriers · " + counts.idle + " idle · " +
+      counts.to_pickup + " to pickup · " + counts.to_dropoff + " to dropoff · carrying " + held + " of " + cap);
+    head.firstChild.id = "couriers-title";
+    sec.appendChild(head);
+    var wrap = el("div", { "class": "tablewrap" });
+    var table = el("table", { "class": "stack" });
+    table.appendChild(el("caption", { "class": "vh" }, "Couriers in courier_id order"));
+    var thead = el("thead"), hr = el("tr");
+    ["Courier", "Status", "Shift", "Load", "Route"].forEach(function (t) { hr.appendChild(el("th", { scope: "col" }, t)); });
+    thead.appendChild(hr); table.appendChild(thead);
+    var body = el("tbody", { "data-testid": "couriers" });
+    list.forEach(function (c) {
+      var id = c.courier_id;
+      var tr = el("tr", { "data-testid": "courier-" + id });
+      tr.appendChild(el("th", { scope: "row", "class": "mono" }, id));
+      var st = el("td", { "data-label": "Status", "class": "lead" });
+      st.appendChild(el("span", { "class": "badge s-" + c.status, "data-testid": "courier-" + id + "-status" }, c.status));
+      tr.appendChild(st);
+      // Shift: "start-end" in seconds of the day, empty (shown as a dash) when the courier
+      // works all day; the clock times follow outside the tested text.
+      var sh = c.shift && typeof c.shift.start === "number" ? c.shift : null;
+      var sf = el("td", { "data-label": "Shift", "class": "num full" });
+      sf.appendChild(el("span", { "class": "mono opt", "data-testid": "courier-" + id + "-shift" },
+                        sh ? sh.start + "-" + sh.end : ""));
+      sf.appendChild(el("span", { "class": "sub" }, sh ? clock(sh.start) + "–" + clock(sh.end) : "all day"));
+      tr.appendChild(sf);
+      var n = (c.order_ids || []).length, k = c.capacity;
+      var ld = el("td", { "data-label": "Load", "class": "num full" });
+      ld.appendChild(el("span", { "class": "load", "data-testid": "courier-" + id + "-load" }, n + "/" + k));
+      var meter = el("span", { "class": "meter", "aria-hidden": "true" });
+      for (var i = 0; i < k; i++) meter.appendChild(el("i", { "class": i < n ? "on" : "" }));
+      ld.appendChild(meter);
+      tr.appendChild(ld);
+      var rt = el("td", { "data-label": "Route", "class": "full" });
+      rt.appendChild(routeNode(id, c.route || []));
+      tr.appendChild(rt);
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    wrap.appendChild(table);
+    sec.appendChild(wrap);
+    var empty = el("p", { "class": "empty" }, "No couriers in this day.");
+    empty.hidden = list.length > 0;
+    sec.appendChild(empty);
+    return sec;
+  }
+
+  function renderOrders(page, status) {
+    var orders = page.orders || [];
+    var sec = el("section", { "class": "section panel", "aria-labelledby": "orders-title" });
+    var label = status ? status.replace("_", " ") + " orders" : "all orders";
+    var meta = orders.length ? "first " + orders.length + " of " + label + (page.has_more ? " · more not shown" : "")
+                             : label;
+    var head = sectionHead("Orders", meta);
+    head.firstChild.id = "orders-title";
+    sec.appendChild(head);
+    var wrap = el("div", { "class": "tablewrap" });
+    var table = el("table", { "class": "stack" });
+    table.appendChild(el("caption", { "class": "vh" }, "The first 50 orders with the chosen status"));
+    var thead = el("thead"), hr = el("tr");
+    ["Order", "Status", "Courier", "Restaurant", "Price", "Promised by", "Estimate"].forEach(function (t) {
+      hr.appendChild(el("th", { scope: "col" }, t));
+    });
+    thead.appendChild(hr); table.appendChild(thead);
+    var body = el("tbody", { "data-testid": "orders" });
+    orders.forEach(function (o) {
+      var id = o.order_id;
+      var tr = el("tr", { "data-testid": "order-" + id });
+      tr.appendChild(el("th", { scope: "row", "class": "mono" }, id));
+      var st = el("td", { "data-label": "Status", "class": "lead" });
+      st.appendChild(el("span", { "class": "badge s-" + o.status, "data-testid": "order-" + id + "-status" }, o.status));
+      tr.appendChild(st);
+      var cr = el("td", { "data-label": "Courier", "class": "half" });
+      cr.appendChild(el("span", { "class": "mono opt", "data-testid": "order-" + id + "-courier" },
+                        o.courier_id === null || o.courier_id === undefined ? "" : o.courier_id));
+      tr.appendChild(cr);
+      tr.appendChild(el("td", { "data-label": "Restaurant", "class": "mono half" }, o.restaurant_id));
+      tr.appendChild(el("td", { "data-label": "Price", "class": "num half" },
+                        typeof o.price === "number" ? shekels(o.price) : ""));
+      var pr = el("td", { "data-label": "Promised by", "class": "num half" },
+                  typeof o.promised_by === "number" ? clock(o.promised_by) : "");
+      if (typeof o.scheduled_for === "number") pr.appendChild(el("span", { "class": "sub" }, "scheduled"));
+      tr.appendChild(pr);
+      // The delivery estimate (stage 3): only for orders on their way; late ones are marked.
+      var late = typeof o.eta === "number" && typeof o.promised_by === "number" && o.eta > o.promised_by;
+      tr.appendChild(el("td", { "data-label": "Estimate", "class": "num half" + (late ? " late" : "") },
+                        typeof o.eta === "number" ? clock(o.eta) + (late ? " late" : "") : "—"));
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    wrap.appendChild(table);
+    sec.appendChild(wrap);
+    var empty = el("p", { "class": "empty" }, status ? "No " + status.replace("_", " ") + " orders." : "No orders yet.");
+    empty.hidden = orders.length > 0;
+    sec.appendChild(empty);
+    return sec;
+  }
+
+  function render(summary, couriers, page, status) {
+    var frag = document.createDocumentFragment();
+    var grid = el("section", { "class": "summary", "aria-label": "Summary" });
+    grid.appendChild(summaryCard("Time of day", "summary-at", summary.at, "seconds · " + clock(summary.at)));
+    grid.appendChild(summaryCard("Accepted", "summary-accepted", summary.accepted, "orders placed and accepted"));
+    grid.appendChild(summaryCard("Delivered", "summary-delivered", summary.delivered,
+      summary.accepted ? Math.round(100 * summary.delivered / summary.accepted) + "% of accepted" : "no orders yet"));
+    grid.appendChild(summaryCard("Value", "summary-value", summary.value,
+      "agorot · " + (typeof summary.value === "number" ? shekels(summary.value) : "")));
+    frag.appendChild(grid);
+    frag.appendChild(renderCouriers(couriers.couriers || []));
+    frag.appendChild(renderOrders(page, status));
+    while (dayEl.firstChild) dayEl.removeChild(dayEl.firstChild);
+    dayEl.appendChild(frag);
+    dayEl.hidden = false;
+    introEl.hidden = true;
+  }
+
+  function read(kind) {
+    if (kind !== "open" && !opened) {
+      // Nothing to read again yet; an error from a failed Open stays visible.
+      setStatus(errorEl.hidden ? "idle" : "error", "Not opened yet. Enter the ops token and choose Open.");
+      return;
+    }
+    var token = tokenEl.value.trim();
+    var status = filterEl.value;
+    var my = ++seq;
+    clearAlerts();
+    setBusy(kind === "open" ? openBtn : refreshBtn, true);
+    setStatus("busy", kind === "open" ? "Opening…" : "Refreshing…");
+    // A token that cannot travel in a header cannot be the ops token.
+    if (token === "" || /[^\x20-\x7e\xa0-\xff]/.test(token)) {
+      setBusy(null, false);
+      showAuthError();
+      return;
+    }
+    var q = "/orders?limit=50" + (status ? "&status=" + encodeURIComponent(status) : "");
+    Promise.all([api("/summary", token), api("/couriers", token), api(q, token)]).then(function (rs) {
+      if (my !== seq) return;
+      setBusy(null, false);
+      if (rs.some(function (r) { return r.status === 401 || r.status === 403; })) { showAuthError(); return; }
+      var bad = rs.filter(function (r) { return r.status !== 200 || !r.body; })[0];
+      if (bad) {
+        var msg = bad.body && bad.body.error ? bad.body.error.message + " (" + bad.status + ")" : "HTTP " + bad.status;
+        showNotice("The service could not be read just now: " + msg + ". Try Refresh.");
+        setStatus(opened ? "loaded" : "error", opened ? "Showing the last successful read." : "Not opened.");
+        return;
+      }
+      opened = true;
+      render(rs[0].body, rs[1].body, rs[2].body, status);
+      setStatus("loaded", "Day read at " + new Date().toLocaleTimeString() + " · day time " + plainInt(rs[0].body.at) + " s");
+    }, function () {
+      if (my !== seq) return;
+      setBusy(null, false);
+      showNotice("The service did not answer. Check that it is running, then try Refresh.");
+      setStatus(opened ? "loaded" : "error", opened ? "Showing the last successful read." : "Not opened.");
+    });
+  }
+
+  form.addEventListener("submit", function (e) { e.preventDefault(); read("open"); });
+  refreshBtn.addEventListener("click", function () { read("refresh"); });
+  filterEl.addEventListener("change", function () { if (opened) read("refresh"); });
+})();
+</script>
+</body>
+</html>

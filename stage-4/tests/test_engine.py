@@ -1,0 +1,2187 @@
+"""Unit tests for the stage-3 domain engine and the stage-3 starting policy (no HTTP).
+
+The stage-2 tests carry over (a stage-3 day without traffic, shifts, scheduled orders or late
+reports behaves as stage 2, apart from the new fields and the 1,800 s dispatch window); the
+stage-3 tests follow the shared contract J1-J9."""
+
+import copy
+import heapq
+import importlib
+import importlib.util
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+STAGE_DIR = Path(__file__).resolve().parents[1]
+if str(STAGE_DIR) not in sys.path:
+    sys.path.insert(0, str(STAGE_DIR))
+
+from app import policy as policy_module  # noqa: E402
+from app.engine import Engine  # noqa: E402
+from app.policy import ReferencePolicy, ReplanScheduledPolicy  # noqa: E402
+from app.rules import Traffic, blocks, late_value, leg_share, split_price, travel_seconds  # noqa: E402
+
+
+# --------------------------------------------------------------------------- helpers
+
+def make_seed(restaurants, couriers, customers=("u1",), caps=None):
+    """restaurants: {id: ((x, y), prep)}, couriers: {id: (x, y)}, caps: {courier_id: capacity}
+    (a courier without one has no "capacity" field)."""
+    caps = caps or {}
+    out_couriers = []
+    for cid, (x, y) in couriers.items():
+        c = {"courier_id": cid, "location": {"x": x, "y": y}, "token": f"tok-{cid}"}
+        if cid in caps:
+            c["capacity"] = caps[cid]
+        out_couriers.append(c)
+    return {
+        "restaurants": [
+            {"restaurant_id": rid, "location": {"x": x, "y": y}, "prep_seconds": prep}
+            for rid, ((x, y), prep) in restaurants.items()
+        ],
+        "couriers": out_couriers,
+        "customers": [{"customer_id": u, "token": f"tok-{u}"} for u in customers],
+        "ops_token": "tok-ops",
+    }
+
+
+def xy(x, y):
+    return {"x": x, "y": y}
+
+
+def P(oid):
+    return {"order_id": oid, "action": "pickup"}
+
+
+def D(oid):
+    return {"order_id": oid, "action": "dropoff"}
+
+
+def oid_n(n):
+    return f"o{n:06d}"
+
+
+def place(engine, restaurant_id, dropoff, price, at, customer_id="u1", scheduled_for=None):
+    if scheduled_for is None:   # the frozen stage-1 and stage-2 engines take no scheduled_for
+        return engine.place_order(customer_id, restaurant_id, dropoff, price, at)
+    return engine.place_order(customer_id, restaurant_id, dropoff, price, at, scheduled_for=scheduled_for)
+
+
+def table_rate(table, t):
+    """J1, written independently of app.rules: the rate of the last entry with from <= t."""
+    if not table:
+        return 20
+    return [e["seconds_per_block"] for e in table if e["from"] <= t][-1]
+
+
+RUSH = [{"from": 0, "seconds_per_block": 20}, {"from": 3600, "seconds_per_block": 32},
+        {"from": 7200, "seconds_per_block": 14}, {"from": 10800, "seconds_per_block": 45},
+        {"from": 12600, "seconds_per_block": 20}]
+RISING = [{"from": 0, "seconds_per_block": 15}, {"from": 2400, "seconds_per_block": 25},
+          {"from": 6000, "seconds_per_block": 40}]
+
+
+def stop_loc(engine, oid, action):
+    order = engine.get_order(oid)
+    if action == "pickup":
+        return engine.restaurants[order["restaurant_id"]]["location"]
+    return order["dropoff"]
+
+
+class Sim:
+    """A stand-in for the courier, customer and ops apps of the stage-2 spec.
+
+    Orders arrive at their times and ticks every 60 s. Each courier app keeps the route the
+    responses give it: a dispatch adds the order's pickup and dropoff to the end, then a routes
+    item replaces the route. An idle courier that gets a route leaves at that response's `at` for
+    its first stop; it reaches a stop travel_seconds later, waits for ready_at at a pickup, and
+    reports the stop; after the response to its report it leaves at once for the first stop of the
+    route it now has. A courier on its way must be given routes that keep its next stop.
+
+    Every request and its response is logged, so two runs can be compared, and the stops each
+    courier makes are logged with their times (for the pay cross-check).
+    """
+
+    def __init__(self, engine, orders, tick_every=60, check=True):
+        self.engine = engine
+        self.orders = list(orders)          # (at, restaurant_id, (x, y), price), sorted by at
+        self.next_order = 0
+        self.tick_every = tick_every
+        self.next_tick = 0
+        self.events = []                    # heap of (at, seq, courier_id, event, order_id)
+        self.seq = 0
+        self.log = []
+        self.place_times = []
+        self.request_times = []
+        self.check = check
+        self.route = {cid: [] for cid in engine.courier_ids}
+        self.loc = {cid: dict(engine.get_courier(cid)["location"]) for cid in engine.courier_ids}
+        self.pending = {}                   # courier_id -> True while it is on its way
+        self.stops_made = {cid: [] for cid in engine.courier_ids}   # [(at, oid, action, loc)]
+        self.left = {}                      # courier_id -> (time, location) it set out from
+        self.before = None                  # optional hook: called with the next request's at
+
+    def state(self):
+        return (self.next_order, self.next_tick, self.seq, copy.deepcopy(self.events),
+                copy.deepcopy(self.route), copy.deepcopy(self.loc), dict(self.pending),
+                copy.deepcopy(self.left))
+
+    def set_state(self, st):
+        (self.next_order, self.next_tick, self.seq, self.events, self.route, self.loc,
+         self.pending, self.left) = copy.deepcopy(st)
+
+    def _leave(self, cid, at):
+        oid, action = self.route[cid][0]
+        loc = stop_loc(self.engine, oid, action)
+        arrive = at + table_rate(self.engine._seed.get("traffic"), at) * blocks(self.loc[cid], loc)
+        self.left[cid] = (at, dict(self.loc[cid]))
+        if action == "pickup":
+            arrive = max(arrive, self.engine.get_order(oid)["ready_at"])
+        self.seq += 1
+        heapq.heappush(self.events, (arrive, self.seq, cid,
+                                     "picked_up" if action == "pickup" else "delivered", oid))
+        self.pending[cid] = True
+
+    def _rule_4(self, at):
+        """§1 rule 4 after a response to a request at `at`: no courier holds nothing while an
+        accepted order is undispatched past its promised_by (< T)."""
+        engine = self.engine
+        T = getattr(engine, "max_at", at)
+        if any(engine.orders[oid]["promised_by"] < T for oid in engine._undispatched):
+            # Stage 3 (K1): only couriers on shift at both the request's at and T count (the
+            # frozen engines have no shifts).
+            eligible = getattr(engine, "eligible", lambda cid, r, t: True)
+            assert all(engine.couriers[cid]["order_ids"] or not eligible(cid, at, T)
+                       for cid in engine.courier_ids), at
+
+    def _follow(self, body, at, reporter=None):
+        self._rule_4(at)
+        touched = {}
+        if reporter is not None:
+            touched[reporter] = True
+        for d in body["dispatches"]:
+            cid, oid = d["courier_id"], d["order_id"]
+            self.route[cid] += [(oid, "pickup"), (oid, "dropoff")]
+            touched[cid] = True
+        for item in body.get("routes", []):
+            cid = item["courier_id"]
+            stops = [(s["order_id"], s["action"]) for s in item["stops"]]
+            if cid in self.pending:
+                assert stops and stops[0] == self.route[cid][0], ("next stop moved", cid)
+            self.route[cid] = stops
+            touched[cid] = True
+        for cid in touched:
+            if cid not in self.pending and self.route[cid]:
+                self._leave(cid, at)
+            if self.check:
+                engine_route = self.engine.get_courier(cid).get("route")
+                if engine_route is not None:
+                    assert [(s["order_id"], s["action"]) for s in engine_route] == self.route[cid]
+
+    def run_until(self, end):
+        while True:
+            t_order = self.orders[self.next_order][0] if self.next_order < len(self.orders) else None
+            t_event = self.events[0][0] if self.events else None
+            t_tick = self.next_tick
+            t = min(x for x in (t_order, t_event, t_tick) if x is not None)
+            if t > end:
+                return
+            if self.before is not None:
+                self.before(t)
+            started = time.perf_counter()
+            if t_event is not None and t_event == t:
+                at, _, cid, event, oid = heapq.heappop(self.events)
+                del self.pending[cid]
+                del self.left[cid]
+                status, body = self.engine.report(cid, event, oid, at)
+                self.request_times.append(time.perf_counter() - started)
+                self.log.append(("report", cid, event, oid, at, status, body))
+                assert status == 200, body
+                action = "pickup" if event == "picked_up" else "dropoff"
+                loc = stop_loc(self.engine, oid, action)
+                self.loc[cid] = dict(loc)
+                assert self.route[cid][0] == (oid, action)
+                self.route[cid].pop(0)
+                self.stops_made[cid].append((at, oid, action, dict(loc)))
+                self._follow(body, at, reporter=cid)
+            elif t_order is not None and t_order == t:
+                entry = self.orders[self.next_order]
+                at, rid, (x, y), price = entry[:4]
+                self.next_order += 1
+                status, body = place(self.engine, rid, xy(x, y), price, at,
+                                     scheduled_for=entry[4] if len(entry) > 4 else None)
+                elapsed = time.perf_counter() - started
+                self.place_times.append(elapsed)
+                self.request_times.append(elapsed)
+                self.log.append(("order", rid, x, y, price, at, status, body))
+                if status == 201:
+                    self._follow(body, at)
+            else:
+                status, body = self.engine.tick(t)
+                self.request_times.append(time.perf_counter() - started)
+                self.next_tick += self.tick_every
+                self.log.append(("tick", t, status, body))
+                assert status == 200, body
+                self._follow(body, t)
+
+
+def random_shifts(rng, seed, share=0.7, day=6 * 3600):
+    """Give about `share` of the couriers a shift starting somewhere in [0, day)."""
+    seed = copy.deepcopy(seed)
+    for c in seed["couriers"]:
+        if rng.random() < share:
+            start = rng.randrange(0, day)
+            c["shift"] = {"start": start, "end": start + rng.randrange(1800, 4 * 3600)}
+    return seed
+
+
+def random_world(rng, n_restaurants, n_couriers, lo=0, hi=399, prep=(300, 1500), caps=(1, 1),
+                 traffic=None):
+    """Restaurants and couriers uniform in the square [lo, hi]², capacities uniform in caps."""
+    restaurants = {
+        f"r{i}": ((rng.randint(lo, hi), rng.randint(lo, hi)), rng.randrange(*prep))
+        for i in range(1, n_restaurants + 1)
+    }
+    couriers = {f"c{i}": (rng.randint(lo, hi), rng.randint(lo, hi)) for i in range(1, n_couriers + 1)}
+    capacities = {cid: rng.randint(*caps) for cid in couriers}
+    seed = make_seed(restaurants, couriers, customers=("u1", "u2"), caps=capacities)
+    if traffic is not None:
+        seed["traffic"] = copy.deepcopy(traffic)
+    return seed
+
+
+def random_orders(rng, seed, n_orders, day=86400, reach=40, start=0, scheduled=0.0):
+    """Orders at uniform times in [start, start + day), drop-offs within `reach` blocks per axis;
+    a share `scheduled` of them scheduled for up to 3 h after the earliest allowed time."""
+    rests = seed["restaurants"]
+    out = []
+    for _ in range(n_orders):
+        r = rests[rng.randrange(len(rests))]
+        x = min(399, max(0, r["location"]["x"] + rng.randint(-reach, reach)))
+        y = min(399, max(0, r["location"]["y"] + rng.randint(-reach, reach)))
+        at = start + rng.randrange(day)
+        order = (at, r["restaurant_id"], (x, y), rng.randrange(1000, 100001))
+        if scheduled and rng.random() < scheduled:
+            order += (at + r["prep_seconds"] + rng.randrange(0, 3 * 3600),)
+        out.append(order)
+    out.sort(key=lambda o: o[0])
+    return out
+
+
+class ScriptPolicy:
+    """A test policy that accepts every order and answers each successful mutation with the next
+    scripted (dispatches, routes) pair, or nothing. It lets a test drive the engine's own rules."""
+
+    name = "script"
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.script = []
+        self.forgotten = []
+        self.net = []
+        self.reports = []
+        self.calls = []
+        self.request_ats = []
+
+    def place(self, order, at):
+        return True
+
+    def dispatch(self, at, reporter, request_at=None):
+        self.calls.append((at, reporter))
+        self.request_ats.append(request_at)
+        if self.script:
+            return self.script.pop(0)
+        return [], {}
+
+    def reported(self, courier_id, order_id, action):
+        self.reports.append((courier_id, order_id, action))
+
+    def forget(self, order_id):
+        self.forgotten.append(order_id)
+
+    def net_assigned(self, courier_id, order_id):
+        self.net.append((courier_id, order_id))
+
+    def to_state(self):
+        return {}
+
+    def load_state(self, state):
+        pass
+
+
+@pytest.fixture
+def script_engine(monkeypatch):
+    monkeypatch.setitem(policy_module.POLICIES, ScriptPolicy.name, ScriptPolicy)
+
+    def build(seed):
+        return Engine(seed, policy=ScriptPolicy.name)
+    return build
+
+
+class UnprunedReferencePolicy(ReferencePolicy):
+    """I8 with J9 read literally: build every candidate plan and value it from scratch."""
+
+    name = "unpruned-reference"
+
+    def _plan_value(self, cid, stops, infos, at):
+        """Value of `stops` for cid, or None when the plan is impossible (contract I8, J9)."""
+        engine = self.engine
+        c = engine.couriers[cid]
+        cap = c["capacity"]
+        on = sum(1 for oid in c["order_ids"] if engine.orders[oid]["status"] == "picked_up")
+        loc = c["location"]
+        table = engine._seed.get("traffic")
+        shift = c["shift"]
+        t, x, y = at, loc["x"], loc["y"]
+        if shift is not None:
+            t = max(t, shift["start"])      # a plan starts no earlier than the shift
+        total = 0
+        for k, (oid, action) in enumerate(stops):
+            rx, ry, dx, dy, ready, prom, price = infos[oid]
+            pickup = action == "pickup"
+            sx, sy = (rx, ry) if pickup else (dx, dy)
+            if k == 0 and c["departed_at"] is not None:
+                # On its way: the first leg has left already and is not re-checked.
+                dep = c["departed_at"]
+                t = dep + table_rate(table, dep) * blocks(xy(x, y), xy(sx, sy))
+                if pickup:
+                    t = max(t, ready)
+                t = max(t, at)
+            else:
+                if pickup and t > prom:
+                    return None
+                if pickup and shift is not None and t >= shift["end"]:
+                    return None     # K2: it would leave for a pickup, held or not, at or after its shift's end
+                t = t + table_rate(table, t) * blocks(xy(x, y), xy(sx, sy))
+                if pickup:
+                    t = max(t, ready)
+            on += 1 if pickup else -1
+            if on > cap:
+                return None
+            if not pickup:
+                if t - prom > 1800:
+                    return None
+                total += late_value(price, t - prom)
+            x, y = sx, sy
+        return total
+
+    def place(self, order, at):
+        new = self._order_info(order)
+        oid = order["order_id"]
+        infos = dict(self._info)
+        infos[oid] = new
+        best = None
+        for cid in self.engine.courier_ids:
+            plan = list(self.plans[cid])
+            s = 1 if self.engine.couriers[cid]["departed_at"] is not None else 0
+            old = self._plan_value(cid, plan, infos, at)
+            if old is None:
+                continue    # R6: a courier whose plan is impossible takes no order
+            for p in range(s, len(plan) + 1):
+                for q in range(p + 1, len(plan) + 2):
+                    cand = plan[:p] + [(oid, "pickup")] + plan[p:]
+                    cand.insert(q, (oid, "dropoff"))
+                    value = self._plan_value(cid, cand, infos, at)
+                    if value is None:
+                        continue
+                    rise = value - old
+                    if best is None or rise > best[0]:
+                        best = (rise, cid, p, q)
+        if best is None or self._cannot_accept(best[0], order["price"]):
+            return False
+        self._record(order, new, best[1], best[2], best[3])
+        return True
+
+
+class UnprunedReplanScheduledPolicy(ReplanScheduledPolicy):
+    """S3-E1 read literally: every value from scratch (I8, J9), every candidate built."""
+
+    name = "unpruned-replan-scheduled"
+    _plan_value = UnprunedReferencePolicy._plan_value
+
+    def _value(self, cid, at):
+        return self._plan_value(cid, list(self.plans[cid]), self._info, at)
+
+    def place(self, order, at, threshold=True):
+        new = self._order_info(order)
+        oid = order["order_id"]
+        infos = dict(self._info)
+        infos[oid] = new
+        best = None
+        for cid in self.engine.courier_ids:
+            plan = list(self.plans[cid])
+            s = 1 if self.engine.couriers[cid]["departed_at"] is not None else 0
+            old = self._plan_value(cid, plan, infos, at)
+            if old is None:
+                continue
+            for p in range(s, len(plan) + 1):
+                for q in range(p + 1, len(plan) + 2):
+                    cand = plan[:p] + [(oid, "pickup")] + plan[p:]
+                    cand.insert(q, (oid, "dropoff"))
+                    value = self._plan_value(cid, cand, infos, at)
+                    if value is not None and (best is None or value - old > best[0]):
+                        best = (value - old, cid, p, q)
+        if best is None or (threshold and self._cannot_accept(best[0], order["price"])):
+            return False
+        self._record(order, new, best[1], best[2], best[3])
+        return True
+
+
+UNPRUNED = {"reference": UnprunedReferencePolicy, "replan-scheduled": UnprunedReplanScheduledPolicy}
+
+
+def check_invariants(engine):
+    """§1 rules 1-3 and 5 (stage-2 forms) and route validity on a whole engine state."""
+    holder = {}
+    for cid in engine.courier_ids:
+        c = engine.get_courier(cid)
+        assert len(c["order_ids"]) <= c["capacity"]
+        for oid in c["order_ids"]:
+            assert oid not in holder
+            holder[oid] = cid
+        internal = engine.couriers[cid]
+        assert engine.check_route(internal, internal["route"])
+        route = c["route"]
+        if route:
+            assert c["order_id"] == route[0]["order_id"]
+            assert c["status"] == ("to_pickup" if route[0]["action"] == "pickup" else "to_dropoff")
+            assert internal["departed_at"] is not None
+        else:
+            assert c["status"] == "idle" and c["order_id"] is None and c["order_ids"] == []
+            assert internal["departed_at"] is None
+    for oid, o in engine.orders.items():
+        if o["status"] in ("dispatched", "picked_up"):
+            assert holder.get(oid) == o["courier_id"]
+        else:
+            assert oid not in holder
+        if o["status"] == "placed":
+            assert o["courier_id"] is None and o["dispatched_at"] is None
+    ledger = engine.ledger(limit=10 ** 9)["entries"]
+    assert len({e["order_id"] for e in ledger}) == len(ledger)
+    for e in ledger:
+        assert e["restaurant"] + e["courier"] + e["platform"] == e["price"]
+
+
+def check_responses(log):
+    """Every response names a courier in routes at most once and an order in dispatches at most
+    once, and routes come in courier_id order."""
+    for entry in log:
+        body = entry[-1]
+        ds = body.get("dispatches", [])
+        assert len({d["order_id"] for d in ds}) == len(ds)
+        cids = [r["courier_id"] for r in body.get("routes", [])]
+        assert cids == sorted(set(cids))
+
+
+def expected_pay(sim):
+    """Each delivered order's share of the legs, recomputed from the stops the couriers made."""
+    pay = {}
+    for cid in sim.engine.courier_ids:
+        loc = next(dict(c["location"]) for c in sim.engine._seed["couriers"] if c["courier_id"] == cid)
+        on_board = []
+        for _, oid, action, stop in sim.stops_made[cid]:
+            share = leg_share(blocks(loc, stop), len(on_board))
+            for o in on_board:
+                pay[o] = pay.get(o, 0) + share
+            if action == "pickup":
+                on_board.append(oid)
+                pay.setdefault(oid, 0)
+            else:
+                on_board.remove(oid)
+            loc = stop
+    return pay
+
+
+# --------------------------------------------------------------------------- §6 times, §9 money
+
+def test_ready_at_and_promised_by_on_spec_numbers():
+    engine = Engine(make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)}), policy="reference")
+    status, body = place(engine, "r1", xy(30, 18), 8400, 3605)
+    assert status == 201
+    order = body["order"]
+    assert order["ready_at"] == 4205 and order["promised_by"] == 4205 + 20 * 26 + 900 == 5625
+    assert set(order) == {"order_id", "customer_id", "restaurant_id", "dropoff", "price", "status",
+                          "placed_at", "ready_at", "promised_by", "courier_id", "dispatched_at",
+                          "picked_up_at", "delivered_at", "scheduled_for", "eta"}
+    assert order["scheduled_for"] is None
+    # J6: c1 leaves (3, 40) at 3605, 35 blocks to the restaurant, waits for ready_at, 26 blocks on.
+    assert order["eta"] == max(3605 + 20 * 35, 4205) + 20 * 26 == 4825
+    assert set(body) == {"order", "dispatches", "routes"}
+    oid = order["order_id"]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": oid}]
+    assert body["routes"] == [{"courier_id": "c1", "stops": [P(oid), D(oid)]}]
+    assert order["status"] == "dispatched" and order["dispatched_at"] == 3605
+
+
+def test_split_with_shared_pay_and_value_table():
+    assert split_price(8400, 260) == (5880, 860, 1660)
+    assert split_price(1000, 1000) == (700, 300, 0)      # capped at what the restaurant leaves
+    assert split_price(1001, 0) == (700, 301, 0)
+    assert leg_share(7, 3) == 23 and leg_share(7, 2) == 35 and leg_share(7, 0) == 0
+    for late, expected in ((-100, 9000), (0, 9000), (1, 8995), (900, 4500), (1800, 0), (1801, -4500)):
+        assert late_value(9000, late) == expected
+    assert travel_seconds(xy(10, 12), xy(30, 18)) == 520
+
+
+# --------------------------------------------------------------------------- capacity
+
+def test_capacity_from_the_reset_body_and_its_range():
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (1, 1), "c3": (2, 2), "c4": (3, 3),
+                                           "c5": (4, 4)}, caps={"c1": 1, "c2": 2, "c3": 3, "c4": 4})
+    engine = Engine(seed, policy="reference")
+    assert [engine.get_courier(c)["capacity"] for c in engine.courier_ids] == [1, 2, 3, 4, 1]
+    assert engine.get_courier("c4") == {
+        "courier_id": "c4", "status": "idle", "location": xy(3, 3), "order_id": None,
+        "delivered_count": 0, "capacity": 4, "order_ids": [], "route": [], "shift": None}
+    assert list(engine.get_courier("c4")) == ["courier_id", "status", "location", "order_id",
+                                              "delivered_count", "capacity", "order_ids", "route",
+                                              "shift"]
+    assert engine.list_couriers() == {"couriers": [engine.get_courier(c) for c in ("c1", "c2", "c3", "c4", "c5")]}
+    for bad in (0, 5, "2", True, 2.0):
+        with pytest.raises(ValueError):
+            Engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}, caps={"c1": bad}), policy="reference")
+
+
+def test_a_courier_holds_at_most_its_capacity_and_takes_more_when_it_has_room():
+    # One courier of capacity 3 at the restaurant; long prep, so every order is on time with it
+    # (within stage 3's 1,800 s dispatch window, so it can be dispatched when placed).
+    engine = Engine(make_seed({"r1": ((50, 50), 1500)}, {"c1": (50, 50)}, caps={"c1": 3}),
+                    policy="reference")
+    ids = []
+    for at in range(5):
+        status, body = place(engine, "r1", xy(50, 50 + at), 5000, at)
+        assert status == 201
+        ids.append(body["order"]["order_id"])
+        if at < 3:   # room: dispatched in its own response
+            assert body["dispatches"] == [{"courier_id": "c1", "order_id": ids[-1]}]
+        else:        # full: planned, not dispatched
+            assert body["dispatches"] == [] and body["routes"] == []
+    c1 = engine.get_courier("c1")
+    assert c1["order_ids"] == ids[:3] and len(c1["route"]) == 6
+    assert engine.list_orders(status="placed")["orders"][0]["order_id"] == ids[3]
+    check_invariants(engine)
+    # The courier makes its stops in route order; the first delivery frees room for one order.
+    while True:
+        first = engine.get_courier("c1")["route"][0]
+        oid, action = first["order_id"], first["action"]
+        status, body = engine.report("c1", "picked_up" if action == "pickup" else "delivered", oid, 3010)
+        assert status == 200
+        check_invariants(engine)
+        if action == "dropoff":
+            break
+        assert body["dispatches"] == []
+    assert len(body["dispatches"]) == 1 and body["dispatches"][0]["order_id"] in ids[3:]
+    assert body["courier"]["order_ids"] == [o for o in ids[:3] if o != oid] + [body["dispatches"][0]["order_id"]]
+    assert len(body["courier"]["order_ids"]) == 3
+
+
+def test_engine_refuses_a_dispatch_beyond_capacity_or_of_a_dispatched_order(script_engine):
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (5, 5)}, caps={"c1": 2})
+    engine = script_engine(seed)
+    engine.policy.script = [([("c1", oid_n(1))], {}), ([("c1", oid_n(2))], {}), ([("c1", oid_n(3))], {})]
+    assert place(engine, "r1", xy(1, 0), 5000, 0)[0] == 201
+    status, body = place(engine, "r1", xy(2, 0), 5000, 0)
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": oid_n(2)}]
+    # One response may name a courier in several dispatches, up to its room.
+    assert body["routes"] == [{"courier_id": "c1", "stops": [P(oid_n(1)), D(oid_n(1)), P(oid_n(2)), D(oid_n(2))]}]
+    with pytest.raises(RuntimeError):
+        place(engine, "r1", xy(3, 0), 5000, 0)   # a third order for a courier of capacity 2
+    engine = script_engine(seed)
+    engine.policy.script = [([("c1", oid_n(1)), ("c2", oid_n(1))], {})]
+    with pytest.raises(RuntimeError):
+        place(engine, "r1", xy(3, 0), 5000, 0)   # the same order twice
+
+
+def test_one_response_may_dispatch_several_orders_to_one_courier(script_engine):
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}, caps={"c1": 3})
+    engine = script_engine(seed)
+    engine.policy.script = [([], {}), ([], {}), ([("c1", oid_n(1)), ("c1", oid_n(2))], {})]
+    place(engine, "r1", xy(1, 0), 5000, 0)
+    place(engine, "r1", xy(2, 0), 5000, 0)
+    status, body = engine.tick(5)
+    assert body == {"dispatches": [{"courier_id": "c1", "order_id": oid_n(1)},
+                                   {"courier_id": "c1", "order_id": oid_n(2)}],
+                    "routes": [{"courier_id": "c1", "stops": [P(oid_n(1)), D(oid_n(1)),
+                                                              P(oid_n(2)), D(oid_n(2))]}]}
+    assert engine.get_courier("c1")["order_ids"] == [oid_n(1), oid_n(2)]
+    assert engine.get_order(oid_n(2))["dispatched_at"] == 5
+
+
+# --------------------------------------------------------------------------- routes
+
+def test_route_validity(script_engine):
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (9, 9)}, caps={"c1": 2})
+    engine = script_engine(seed)
+    engine.policy.script = [([("c1", oid_n(1))], {}), ([("c1", oid_n(2))], {})]
+    place(engine, "r1", xy(1, 0), 5000, 0)
+    place(engine, "r1", xy(2, 0), 5000, 0)
+    c = engine.couriers["c1"]
+    o1, o2 = oid_n(1), oid_n(2)
+    ok = [(o1, "pickup"), (o2, "pickup"), (o2, "dropoff"), (o1, "dropoff")]
+    assert engine.check_route(c, ok)
+    for bad in (
+        [(o1, "pickup"), (o1, "dropoff"), (o2, "pickup")],                       # a stop missing
+        [(o1, "pickup"), (o2, "dropoff"), (o2, "pickup"), (o1, "dropoff")],      # dropoff before pickup
+        ok + [(o1, "dropoff")],                                                  # a stop twice
+        [(o1, "pickup"), (o2, "pickup"), (o2, "dropoff"), (oid_n(9), "dropoff")],  # an order it does not hold
+        [(o1, "pickup"), (o2, "pickup"), (o2, "dropoff"), (o1, "deliver")],      # not an action
+    ):
+        assert not engine.check_route(c, bad)
+    # After a pickup the order needs only its dropoff.
+    engine.policy.script = [([], {"c1": [(o2, "pickup"), (o1, "dropoff"), (o2, "dropoff")]})]
+    status, body = engine.report("c1", "picked_up", o1, 0)
+    assert status == 200
+    assert body["routes"] == [{"courier_id": "c1", "stops": [P(o2), D(o1), D(o2)]}]
+    assert not engine.check_route(engine.couriers["c1"], [(o1, "pickup"), (o1, "dropoff"), (o2, "pickup"), (o2, "dropoff")])
+    # An invalid route from a policy is never answered.
+    engine.policy.script = [([], {"c1": [(o2, "pickup"), (o2, "dropoff")]})]
+    with pytest.raises(RuntimeError):
+        engine.tick(1)
+
+
+def test_a_courier_on_its_way_keeps_its_next_stop(script_engine):
+    seed = make_seed({"r1": ((0, 0), 0), "r2": ((50, 0), 0)}, {"c1": (20, 0)}, caps={"c1": 2})
+    o1, o2 = oid_n(1), oid_n(2)
+    engine = script_engine(seed)
+    engine.policy.script = [([("c1", o1)], {})]
+    place(engine, "r1", xy(1, 0), 5000, 0)
+    assert engine.couriers["c1"]["departed_at"] == 0
+    # A new route for a courier on its way must start with the same stop.
+    engine.policy.script = [([("c1", o2)], {"c1": [(o2, "pickup"), (o1, "pickup"), (o1, "dropoff"), (o2, "dropoff")]})]
+    with pytest.raises(RuntimeError):
+        place(engine, "r2", xy(51, 0), 5000, 10)
+    engine = script_engine(seed)
+    engine.policy.script = [([("c1", o1)], {}),
+                            ([("c1", o2)], {"c1": [(o1, "pickup"), (o2, "pickup"), (o2, "dropoff"), (o1, "dropoff")]})]
+    place(engine, "r1", xy(1, 0), 5000, 0)
+    status, body = place(engine, "r2", xy(51, 0), 5000, 10)
+    assert status == 201
+    assert body["routes"] == [{"courier_id": "c1", "stops": [P(o1), P(o2), D(o2), D(o1)]}]
+    # Still on the leg that started at 0: the departure does not move.
+    assert engine.couriers["c1"]["departed_at"] == 0
+    # A reorder that keeps the first stop is fine; a route identical to the current one is no change.
+    engine.policy.script = [([], {"c1": [(o1, "pickup"), (o2, "pickup"), (o1, "dropoff"), (o2, "dropoff")]}),
+                            ([], {"c1": [(o1, "pickup"), (o2, "pickup"), (o1, "dropoff"), (o2, "dropoff")]})]
+    assert engine.tick(20)[1]["routes"] == [{"courier_id": "c1", "stops": [P(o1), P(o2), D(o1), D(o2)]}]
+    assert engine.tick(30)[1] == {"dispatches": [], "routes": []}
+
+
+def test_the_response_to_a_report_may_reorder_all_remaining_stops(script_engine):
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (0, 0)}, caps={"c1": 3, "c2": 3})
+    o1, o2, o3 = oid_n(1), oid_n(2), oid_n(3)
+    engine = script_engine(seed)
+    engine.policy.script = [
+        ([("c1", o1)], {}), ([("c1", o2)], {}), ([("c1", o3)], {}),
+        ([], {"c1": [(o1, "pickup"), (o2, "pickup"), (o3, "pickup"), (o1, "dropoff"), (o2, "dropoff"), (o3, "dropoff")]}),
+    ]
+    for k in (1, 2, 3):
+        place(engine, "r1", xy(k, 0), 5000, 0)
+    engine.tick(0)
+    for oid in (o1, o2, o3):
+        assert engine.report("c1", "picked_up", oid, 0)[0] == 200
+    assert [s["order_id"] for s in engine.get_courier("c1")["route"]] == [o1, o2, o3]
+    # The reporter has not left yet: its response may start the route anywhere.
+    engine.policy.script = [([], {"c1": [(o3, "dropoff"), (o2, "dropoff")]})]
+    status, body = engine.report("c1", "delivered", o1, 20)
+    assert status == 200
+    assert body["routes"] == [{"courier_id": "c1", "stops": [D(o3), D(o2)]}]
+    assert body["courier"]["route"] == [D(o3), D(o2)] and body["courier"]["order_id"] == o3
+    assert body["courier"]["status"] == "to_dropoff"
+    assert engine.couriers["c1"]["departed_at"] == 20
+    assert engine.policy.calls[-1] == (20, "c1")
+    # Once it has left, the same kind of reorder is refused.
+    engine.policy.script = [([], {"c1": [(o2, "dropoff"), (o3, "dropoff")]})]
+    with pytest.raises(RuntimeError):
+        engine.tick(21)
+
+
+def test_routes_array_names_the_couriers_whose_routes_changed(script_engine):
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (0, 0), "c3": (0, 0)}, caps={"c1": 2})
+    o1, o2 = oid_n(1), oid_n(2)
+    engine = script_engine(seed)
+    engine.policy.script = [([("c2", o1)], {}), ([("c1", o2)], {})]
+    body = place(engine, "r1", xy(1, 0), 5000, 0)[1]
+    assert body["routes"] == [{"courier_id": "c2", "stops": [P(o1), D(o1)]}]
+    body = place(engine, "r1", xy(2, 0), 5000, 0)[1]
+    assert body["routes"] == [{"courier_id": "c1", "stops": [P(o2), D(o2)]}]
+    # The reporter's route item is there even when nothing else changes; empty once idle.
+    body = engine.report("c2", "picked_up", o1, 0)[1]
+    assert body["routes"] == [{"courier_id": "c2", "stops": [D(o1)]}] and body["dispatches"] == []
+    body = engine.report("c2", "delivered", o1, 20)[1]
+    assert body["routes"] == [{"courier_id": "c2", "stops": []}]
+    assert body["courier"]["status"] == "idle" and body["courier"]["order_ids"] == []
+    assert engine.couriers["c2"]["departed_at"] is None
+    assert engine.tick(30)[1] == {"dispatches": [], "routes": []}
+
+
+# --------------------------------------------------------------------------- reports
+
+def test_report_refusal_order_on_routes(script_engine):
+    seed = make_seed({"r1": ((0, 0), 600)}, {"c1": (0, 0), "c2": (5, 5)}, caps={"c1": 2})
+    o1, o2, o3 = oid_n(1), oid_n(2), oid_n(3)
+    engine = script_engine(seed)
+    engine.policy.script = [([("c1", o1)], {}),
+                            ([("c1", o2)], {"c1": [(o1, "pickup"), (o2, "pickup"), (o1, "dropoff"), (o2, "dropoff")]}),
+                            ([], {})]
+    place(engine, "r1", xy(1, 0), 5000, 0)
+    place(engine, "r1", xy(2, 0), 5000, 0)
+    place(engine, "r1", xy(3, 0), 5000, 0)      # o3: accepted, never dispatched
+    before = engine.to_state()
+
+    def code(*args):
+        status, body = engine.report(*args)
+        assert status == 409, body
+        return body["error"]["code"]
+
+    # wrong_order: an order the courier does not hold (unknown, undispatched, another courier).
+    assert code("c1", "picked_up", "nope", 700) == "wrong_order"
+    assert code("c1", "delivered", o3, 700) == "wrong_order"
+    assert code("c2", "picked_up", o1, 700) == "wrong_order"
+    # wrong_state: a held order whose stop is not the first stop; it wins over not_ready.
+    assert code("c1", "picked_up", o2, 700) == "wrong_state"
+    assert code("c1", "picked_up", o2, 10) == "wrong_state"
+    assert code("c1", "delivered", o1, 700) == "wrong_state"
+    # not_ready: the first stop, before ready_at.
+    assert code("c1", "picked_up", o1, 599) == "not_ready"
+    assert engine.to_state() == before
+    assert engine.policy.reports == []
+    assert engine.report("c1", "picked_up", o1, 600)[0] == 200
+    # Now o2's pickup is first: o1's dropoff is not, even though o1 is on board.
+    assert code("c1", "delivered", o1, 700) == "wrong_state"
+    assert code("c1", "picked_up", o1, 700) == "wrong_state"
+    assert engine.report("c1", "picked_up", o2, 600)[0] == 200
+    assert engine.report("c1", "delivered", o1, 620)[0] == 200
+    assert code("c1", "delivered", o1, 621) == "wrong_order"     # no longer held
+    # stale_time comes before all of them.
+    assert code("c1", "delivered", "nope", 619) == "stale_time"
+    assert engine.policy.reports == [("c1", o1, "pickup"), ("c1", o2, "pickup"), ("c1", o1, "dropoff")]
+
+
+def test_pickup_moves_the_courier_and_status_follows_the_first_stop(script_engine):
+    seed = make_seed({"r1": ((10, 12), 600)}, {"c1": (20, 20)}, caps={"c1": 2})
+    o1, o2 = oid_n(1), oid_n(2)
+    engine = script_engine(seed)
+    engine.policy.script = [([("c1", o1)], {}),
+                            ([("c1", o2)], {"c1": [(o1, "pickup"), (o2, "pickup"), (o2, "dropoff"), (o1, "dropoff")]})]
+    place(engine, "r1", xy(12, 12), 5000, 0)
+    place(engine, "r1", xy(14, 12), 5000, 0)
+    assert engine.get_courier("c1") == {
+        "courier_id": "c1", "status": "to_pickup", "location": xy(20, 20), "order_id": o1,
+        "delivered_count": 0, "capacity": 2, "order_ids": [o1, o2],
+        "route": [P(o1), P(o2), D(o2), D(o1)], "shift": None}
+    engine.report("c1", "picked_up", o1, 600)
+    status, body = engine.report("c1", "picked_up", o2, 600)
+    assert body["courier"] == {
+        "courier_id": "c1", "status": "to_dropoff", "location": xy(10, 12), "order_id": o2,
+        "delivered_count": 0, "capacity": 2, "order_ids": [o1, o2], "route": [D(o2), D(o1)],
+        "shift": None}
+    assert engine.get_order(o1)["status"] == engine.get_order(o2)["status"] == "picked_up"
+    status, body = engine.report("c1", "delivered", o2, 700)
+    assert body["courier"]["location"] == xy(14, 12) and body["courier"]["delivered_count"] == 1
+    assert body["courier"]["order_ids"] == [o1] and body["courier"]["order_id"] == o1
+
+
+# --------------------------------------------------------------------------- shared travel
+
+def test_leg_pay_worked_example(script_engine):
+    # c1 (capacity 3) starts 3 blocks from r1 and carries three orders: P1 P2 P3 D1 D2 D3.
+    seed = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 3)}, caps={"c1": 3})
+    o1, o2, o3 = oid_n(1), oid_n(2), oid_n(3)
+    engine = script_engine(seed)
+    engine.policy.script = [
+        ([("c1", o1)], {}),
+        ([("c1", o2)], {"c1": [(o1, "pickup"), (o2, "pickup"), (o1, "dropoff"), (o2, "dropoff")]}),
+        ([("c1", o3)], {"c1": [(o1, "pickup"), (o2, "pickup"), (o3, "pickup"),
+                               (o1, "dropoff"), (o2, "dropoff"), (o3, "dropoff")]}),
+    ]
+    place(engine, "r1", xy(7, 0), 5000, 0)
+    place(engine, "r1", xy(10, 0), 5000, 0)
+    place(engine, "r1", xy(10, 5), 1000, 0)
+    # The trip to the first pickup has nobody on board: it pays nothing. Pickups at one place: 0.
+    for oid in (o1, o2, o3):
+        assert engine.report("c1", "picked_up", oid, 60)[0] == 200
+    assert engine._pay == {o1: 0, o2: 0, o3: 0}
+    # P3 -> D1: 7 blocks, 3 on board: floor(70 / 3) = 23 each (one agora lost to the floor).
+    assert engine.report("c1", "delivered", o1, 200)[0] == 200
+    # D1 -> D2: 3 blocks, 2 on board: 15 each. D2 -> D3: 5 blocks, 1 on board: 50.
+    assert engine.report("c1", "delivered", o2, 260)[0] == 200
+    assert engine.report("c1", "delivered", o3, 360)[0] == 200
+    entries = engine.ledger()["entries"]
+    assert [(e["order_id"], e["courier"]) for e in entries] == [
+        (o1, 600 + 23), (o2, 600 + 23 + 15), (o3, 300)]   # o3: min(600 + 88, 1000 - 700)
+    assert entries[2] == {"order_id": o3, "courier_id": "c1", "restaurant_id": "r1", "price": 1000,
+                          "restaurant": 700, "courier": 300, "platform": 0}
+    assert engine.summary()["courier_total"] == 623 + 638 + 300
+
+
+def test_capacity_one_pay_equals_stage_one():
+    rng = random.Random(3)
+    seed = random_world(rng, 20, 12)
+    engine = Engine(seed, policy="reference")
+    sim = Sim(engine, random_orders(rng, seed, 300, day=4 * 3600))
+    sim.run_until(4 * 3600 + 7200)
+    entries = engine.ledger(limit=200)["entries"]
+    assert len(entries) > 50
+    for e in entries:
+        order = engine.get_order(e["order_id"])
+        r = engine.restaurants[order["restaurant_id"]]["location"]
+        stage1 = min(600 + 10 * blocks(r, order["dropoff"]), e["price"] - e["price"] * 70 // 100)
+        assert e["courier"] == stage1
+
+
+@pytest.mark.parametrize("world_seed", [5, 6])
+def test_shared_pay_matches_the_legs_the_couriers_travelled(world_seed):
+    rng = random.Random(world_seed)
+    seed = random_world(rng, 15, 10, 150, 250, caps=(1, 4))
+    engine = Engine(seed, policy="reference")
+    sim = Sim(engine, random_orders(rng, seed, 500, day=3 * 3600, reach=20))
+    sim.run_until(3 * 3600 + 7200)
+    check_invariants(engine)
+    pay = expected_pay(sim)
+    entries = engine.ledger(limit=10 ** 9)["entries"]
+    assert len(entries) > 100
+    shared = 0
+    for e in entries:
+        restaurant = e["price"] * 70 // 100
+        assert e["courier"] == min(600 + pay[e["order_id"]], e["price"] - restaurant)
+        order = engine.get_order(e["order_id"])
+        r = engine.restaurants[order["restaurant_id"]]["location"]
+        shared += pay[e["order_id"]] != 10 * blocks(r, order["dropoff"])
+    assert shared > 0   # some orders really shared legs
+
+
+# --------------------------------------------------------------------------- as_of
+
+def test_order_as_of_boundaries():
+    engine = Engine(make_seed({"r1": ((10, 10), 600)}, {"c1": (10, 10), "c2": (300, 300)}),
+                    policy="reference")
+    a = place(engine, "r1", xy(10, 20), 5000, 100)[1]["order"]
+    oid = a["order_id"]
+    assert engine.get_order(oid, as_of=99) is None
+    at100 = engine.get_order(oid, as_of=100)
+    assert at100 == dict(engine.get_order(oid), eta=None) and at100["status"] == "dispatched"
+    assert engine.report("c1", "picked_up", oid, 700)[0] == 200
+    assert engine.report("c1", "delivered", oid, 900)[0] == 200
+    full = engine.get_order(oid)
+    assert engine.get_order(oid, as_of=900) == full            # as_of = max_at
+    assert engine.get_order(oid, as_of=899) == dict(full, status="picked_up", delivered_at=None)
+    assert engine.get_order(oid, as_of=700) == dict(full, status="picked_up", delivered_at=None)
+    assert engine.get_order(oid, as_of=699) == dict(full, status="dispatched", picked_up_at=None,
+                                                     delivered_at=None)
+    assert engine.get_order(oid, as_of=100)["courier_id"] == "c1"
+    # An order dispatched later than as_of shows no courier.
+    b = place(engine, "r1", xy(10, 30), 5000, 950)[1]["order"]
+    bid = b["order_id"]
+    engine.tick(2000)
+    order = engine.get_order(bid)
+    assert order["dispatched_at"] is not None and order["dispatched_at"] >= 950
+    if order["dispatched_at"] > 950:
+        assert engine.get_order(bid, as_of=950)["courier_id"] is None
+    assert engine.get_order(bid, as_of=949) is None
+    assert engine.get_order("nope", as_of=5) is None
+
+
+def test_order_as_of_before_its_dispatch_has_no_courier():
+    engine = Engine(make_seed({"r1": ((10, 10), 600)}, {"c1": (10, 10)}), policy="reference")
+    a = place(engine, "r1", xy(10, 10), 5000, 0)[1]["order"]["order_id"]
+    b = place(engine, "r1", xy(10, 10), 5000, 10)[1]
+    bid = b["order"]["order_id"]
+    assert b["dispatches"] == []
+    engine.report("c1", "picked_up", a, 600)
+    body = engine.report("c1", "delivered", a, 600)[1]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": bid}]
+    assert engine.get_order(bid, as_of=599) == dict(engine.get_order(bid), status="placed",
+                                                     courier_id=None, dispatched_at=None, eta=None)
+    assert engine.get_order(bid, as_of=600)["courier_id"] == "c1"
+
+
+def test_summary_as_of_penalty_boundary_and_delivery():
+    engine = Engine(make_seed({"r1": ((10, 10), 0)}, {"c1": (10, 10)}), policy="reference")
+    order = place(engine, "r1", xy(10, 10), 9001, 0)[1]["order"]
+    oid, promised_by = order["order_id"], order["promised_by"]
+    engine.tick(promised_by + 5000)
+    assert engine.summary(as_of=promised_by + 1800)["value"] == 0
+    assert engine.summary(as_of=promised_by + 1801)["value"] == -4500
+    assert engine.summary()["value"] == -4500
+    engine.report("c1", "picked_up", oid, promised_by + 5000)
+    engine.report("c1", "delivered", oid, promised_by + 6000)
+    s = engine.summary(as_of=promised_by + 5999)
+    assert (s["at"], s["accepted"], s["delivered"], s["value"], s["courier_total"]) == (
+        promised_by + 5999, 1, 0, -4500, 0)
+    s = engine.summary(as_of=promised_by + 6000)
+    assert s == engine.summary() and s["delivered"] == 1 and s["value"] == -4500
+    assert engine.summary(as_of=0) == {"at": 0, "accepted": 1, "delivered": 0, "value": 0,
+                                       "restaurant_total": 0, "courier_total": 0, "platform_total": 0}
+
+
+def test_summary_and_orders_as_of_reproduce_the_day_as_it_stood():
+    rng = random.Random(21)
+    seed = random_world(rng, 15, 8, 100, 300, caps=(1, 3))
+    engine = Engine(seed, policy="reference")
+    sim = Sim(engine, random_orders(rng, seed, 260, day=3 * 3600, reach=25))
+    seen = {}
+
+    def before(t):
+        # Everything at max_at has happened once the next request is later.
+        if t > engine.max_at and engine.max_at not in seen and rng.random() < 0.15:
+            orders = {}
+            page = engine.list_orders(limit=200)
+            while True:
+                for o in page["orders"]:
+                    orders[o["order_id"]] = o
+                if not page["has_more"]:
+                    break
+                page = engine.list_orders(limit=200, after=page["orders"][-1]["order_id"])
+            seen[engine.max_at] = (engine.summary(), orders)
+
+    sim.before = before
+    sim.run_until(3 * 3600 + 3 * 3600)
+    assert len(seen) > 20
+    for at, (summary, orders) in seen.items():
+        assert engine.summary(as_of=at) == summary
+        for oid in engine.orders:
+            then = orders.get(oid)
+            assert engine.get_order(oid, as_of=at) == (None if then is None else dict(then, eta=None))
+    assert engine.summary(as_of=engine.max_at) == engine.summary()
+
+
+# --------------------------------------------------------------------------- policy (I8)
+
+def test_three_quarters_threshold():
+    # Courier 100 blocks (2000 s) from the restaurants; the order goes from the restaurant to its
+    # own location (no ride). late = 2000 - prep - 900.
+    seed = make_seed({"rA": ((100, 0), 650), "rB": ((100, 0), 649)}, {"c1": (0, 0)})
+    assert place(Engine(seed, policy="reference"), "rA", xy(100, 0), 7200, 0)[0] == 201  # 5400
+    status, body = place(Engine(seed, policy="reference"), "rB", xy(100, 0), 7200, 0)   # 5396
+    assert (status, body["error"]["code"]) == (409, "no_capacity")
+
+
+def test_refusal_does_not_raise_max_at_or_consume_an_id():
+    engine = Engine(make_seed({"r1": ((399, 399), 300)}, {"c1": (0, 0)}), policy="reference")
+    status, body = place(engine, "r1", xy(399, 399), 5000, 50)
+    assert (status, body["error"]["code"]) == (409, "no_capacity")
+    assert engine.max_at == 0 and engine.summary()["accepted"] == 0
+    assert engine.tick(10)[0] == 200
+    assert place(Engine(make_seed({"r1": ((0, 0), 300)}, {"c1": (0, 0)}), policy="reference"),
+                 "r1", xy(1, 1), 5000, 0)[1]["order"]["order_id"] == "o000001"
+
+
+def test_stale_time():
+    engine = Engine(make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)}), policy="reference")
+    assert engine.tick(100)[0] == 200
+    before = engine.to_state()
+    assert place(engine, "r1", xy(30, 18), 8400, 99)[1]["error"]["code"] == "stale_time"
+    assert engine.tick(99)[1]["error"]["code"] == "stale_time"
+    # Stage 3 (J5): a report below max_at is not stale by itself; this one names no held order.
+    assert engine.report("c1", "picked_up", "o000001", 99)[1]["error"]["code"] == "wrong_order"
+    assert engine.to_state() == before
+    assert engine.tick(100)[0] == 200
+    assert place(engine, "r1", xy(30, 18), 8400, 100)[0] == 201
+
+
+def test_capacity_lets_a_courier_carry_two_orders_from_one_restaurant():
+    # One courier (capacity 2) at r1; two orders from r1 to nearby drop-offs. Carried together
+    # both are on time; one after the other the second would be late.
+    engine = Engine(make_seed({"r1": ((0, 0), 300)}, {"c1": (0, 0)}, caps={"c1": 2}), policy="reference")
+    a = place(engine, "r1", xy(30, 0), 5000, 0)[1]
+    oa = a["order"]["order_id"]
+    b = place(engine, "r1", xy(0, 30), 5000, 0)[1]
+    ob = b["order"]["order_id"]
+    assert b["dispatches"] == [{"courier_id": "c1", "order_id": ob}]
+    # The plan picks B up right after A (pickup at the earliest position), then drops it first:
+    # P_A P_B D_B D_A has the highest rise and the earliest positions among equal rises.
+    assert b["routes"][0]["stops"][:2] == [P(oa), P(ob)]
+    check_invariants(engine)
+
+
+def test_pickup_and_dropoff_tie_break_takes_the_earliest_positions():
+    # Everything at one point, long prep: every placement is on time, so all positions tie.
+    engine = Engine(make_seed({"r1": ((50, 50), 1500)}, {"c1": (50, 50)}, caps={"c1": 2}),
+                    policy="reference")
+    a = place(engine, "r1", xy(50, 50), 5000, 0)[1]["order"]["order_id"]
+    b = place(engine, "r1", xy(50, 50), 5000, 1)[1]["order"]["order_id"]
+    # On its way to P_a: B's pickup goes right after it, its dropoff right after its pickup.
+    assert engine.get_courier("c1")["route"] == [P(a), P(b), D(b), D(a)]
+    c = place(engine, "r1", xy(50, 50), 5000, 2)[1]["order"]["order_id"]
+    assert engine.policy.plans["c1"] == [(a, "pickup"), (c, "pickup"), (c, "dropoff"), (b, "pickup"),
+                                         (b, "dropoff"), (a, "dropoff")]
+    # c is planned, not dispatched (no room); the route is the held stops in plan order.
+    assert engine.get_courier("c1")["route"] == [P(a), P(b), D(b), D(a)]
+    assert engine.get_order(c)["status"] == "placed"
+
+
+def test_reporter_without_room_moves_its_next_stop_to_the_front_of_its_plan():
+    engine = Engine(make_seed({"r1": ((50, 50), 1500)}, {"c1": (50, 50)}, caps={"c1": 2}),
+                    policy="reference")
+    a = place(engine, "r1", xy(50, 50), 5000, 0)[1]["order"]["order_id"]
+    b = place(engine, "r1", xy(50, 50), 5000, 1)[1]["order"]["order_id"]
+    c = place(engine, "r1", xy(50, 50), 5000, 2)[1]["order"]["order_id"]
+    status, body = engine.report("c1", "picked_up", a, 3000)
+    assert status == 200 and body["dispatches"] == []
+    # The plan was (c P, c D, b P, b D, a D) after the stop left it; c is not held, so the
+    # courier's next stop (b's pickup) moves to the front.
+    assert body["courier"]["route"] == [P(b), D(b), D(a)]
+    assert engine.policy.plans["c1"][0] == (b, "pickup")
+    check_invariants(engine)
+
+
+def test_rule_4_net_with_capacity_uses_a_courier_holding_nothing(script_engine):
+    # c2 is nearer but holds an order (room for one more): it is not idle. c1 holds nothing.
+    seed = make_seed({"r1": ((10, 10), 600)}, {"c1": (200, 200), "c2": (10, 10)}, caps={"c2": 2})
+    o1, o2 = oid_n(1), oid_n(2)
+    engine = script_engine(seed)
+    engine.policy.script = [([("c2", o1)], {}), ([], {})]
+    place(engine, "r1", xy(10, 10), 5000, 0)
+    order = place(engine, "r1", xy(10, 11), 5000, 0)[1]["order"]
+    assert engine.tick(order["promised_by"])[1]["dispatches"] == []
+    status, body = engine.tick(order["promised_by"] + 1)
+    assert body == {"dispatches": [{"courier_id": "c1", "order_id": o2}],
+                    "routes": [{"courier_id": "c1", "stops": [P(o2), D(o2)]}]}
+    assert engine.policy.forgotten == [o2] and engine.policy.net == [("c1", o2)]
+    assert engine.stats()["net_dispatches"] == 1
+
+
+def test_rule_4_net_takes_an_order_out_of_the_reference_plans():
+    engine = Engine(make_seed({"r1": ((10, 10), 600)}, {"c1": (10, 10), "c2": (60, 10)}),
+                    policy="reference")
+    a = place(engine, "r1", xy(10, 10), 5000, 0)[1]["order"]["order_id"]
+    b = place(engine, "r1", xy(10, 10), 5000, 1)[1]
+    bid = b["order"]["order_id"]
+    assert b["dispatches"] == []
+    assert engine.policy.plans["c1"] == [(a, "pickup"), (a, "dropoff"), (bid, "pickup"), (bid, "dropoff")]
+    promised_by = b["order"]["promised_by"]
+    assert engine.tick(promised_by)[1]["dispatches"] == []
+    body = engine.tick(promised_by + 1)[1]
+    assert body["dispatches"] == [{"courier_id": "c2", "order_id": bid}]
+    assert engine.policy.plans == {"c1": [(a, "pickup"), (a, "dropoff")],
+                                   "c2": [(bid, "pickup"), (bid, "dropoff")]}
+    engine.report("c1", "picked_up", a, promised_by + 2)
+    assert engine.report("c1", "delivered", a, promised_by + 3)[1]["dispatches"] == []
+    check_invariants(engine)
+    # The policy state survives a round trip in that shape.
+    again = Engine.from_state(json.loads(json.dumps(engine.to_state())))
+    assert again.to_state() == engine.to_state()
+
+
+@pytest.mark.parametrize("caps", [(1, 1), (2, 2), (1, 4)])
+def test_reference_keeps_invariants_on_a_followed_day(caps):
+    rng = random.Random(7)
+    seed = random_world(rng, 30, 20, 100, 300, caps=caps)
+    engine = Engine(seed, policy="reference")
+    sim = Sim(engine, random_orders(rng, seed, 900, day=4 * 3600))
+    sim.run_until(4 * 3600 + 7200)
+    check_invariants(engine)
+    check_responses(sim.log)
+    summary = engine.summary()
+    assert summary["accepted"] > 0 and summary["delivered"] == summary["accepted"]
+    net = engine.stats()["net_dispatches"]
+    print(f"\n[caps {caps}] accepted {summary['accepted']}, value {summary['value']}, net {net}")
+    if caps == (1, 1):
+        # With capacity 1 a plan never puts an undispatched order before a held stop, so in a
+        # world that follows the routes the plan is exact and the net never fires.
+        assert net == 0
+
+
+def test_reference_plans_an_order_between_the_held_stops_of_a_full_courier():
+    # The plan's capacity test counts orders on board, while a dispatch needs room among the
+    # orders held. c1 (capacity 2) waits at r1 for A and B (long prep). C's pickup fits right
+    # after A's pickup with 2 on board, so the plan puts it there, but c1 already holds 2 orders:
+    # C is dispatched only when c1 has room, after its first delivery.
+    engine = Engine(make_seed({"r1": ((0, 0), 1000)}, {"c1": (0, 0), "c2": (300, 0)}, caps={"c1": 2}),
+                    policy="reference")
+    a = place(engine, "r1", xy(5, 0), 9000, 0)[1]["order"]["order_id"]
+    b = place(engine, "r1", xy(5, 0), 9000, 1)[1]["order"]["order_id"]
+    c = place(engine, "r1", xy(5, 0), 9000, 2)[1]
+    oc = c["order"]["order_id"]
+    assert engine.get_courier("c1")["order_ids"] == [a, b]
+    assert engine.get_courier("c1")["route"] == [P(a), P(b), D(b), D(a)]
+    assert c["dispatches"] == [] and c["routes"] == []
+    assert engine.policy.plans["c1"] == [(a, "pickup"), (oc, "pickup"), (oc, "dropoff"), (b, "pickup"),
+                                         (b, "dropoff"), (a, "dropoff")]
+    body = engine.report("c1", "picked_up", a, 1000)[1]
+    assert body["dispatches"] == [] and body["courier"]["route"] == [P(b), D(b), D(a)]
+    body = engine.report("c1", "picked_up", b, 1001)[1]
+    assert body["dispatches"] == [] and body["courier"]["route"] == [D(b), D(a)]
+    body = engine.report("c1", "delivered", b, 1101)[1]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": oc}]
+    assert body["courier"]["route"] == [P(oc), D(oc), D(a)]
+    check_invariants(engine)
+
+
+@pytest.mark.parametrize("world_seed, n_rest, n_cour, lo, hi, n_orders, span, reach, caps", [
+    (1, 30, 12, 0, 399, 400, 6 * 3600, 40, (1, 4)),     # spread out: short plans, many refusals
+    (2, 8, 6, 150, 250, 400, 3 * 3600, 15, (1, 4)),     # dense city: long plans, many ties
+    (3, 5, 4, 200, 205, 300, 2 * 3600, 2, (2, 4)),      # nearly one point: plans of dozens
+    (4, 30, 15, 100, 300, 500, 4 * 3600, 30, (1, 2)),
+    (8, 10, 6, 150, 250, 400, 2 * 3600, 20, (1, 1)),    # capacity 1
+])
+def test_pruned_placement_matches_unpruned_reading(monkeypatch, world_seed, n_rest, n_cour, lo, hi,
+                                                   n_orders, span, reach, caps):
+    monkeypatch.setitem(policy_module.POLICIES, UnprunedReferencePolicy.name, UnprunedReferencePolicy)
+    rng = random.Random(world_seed)
+    seed = random_world(rng, n_rest, n_cour, lo, hi, caps=caps)
+    orders = random_orders(rng, seed, n_orders, day=span, reach=reach)
+    logs = []
+    for name in ("reference", UnprunedReferencePolicy.name):
+        sim = Sim(Engine(seed, policy=name), orders)
+        sim.run_until(span + 4 * 3600)
+        check_invariants(sim.engine)
+        logs.append(sim.log)
+    assert logs[0] == logs[1]
+    accepted = sum(1 for e in logs[0] if e[0] == "order" and e[-2] == 201)
+    print(f"\n[world {world_seed}] accepted {accepted} of {n_orders}")
+    assert accepted > 0
+
+
+def test_every_registered_policy_has_an_unpruned_cross_check():
+    assert sorted(UNPRUNED) == sorted(policy_module.POLICIES)
+
+
+def test_policy_env_var_selects_and_rejects(monkeypatch):
+    seed = make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)})
+    # the default is replan-scheduled (S3-E1, kept by the stage-3 measure)
+    assert policy_module.DEFAULT_POLICY == "replan-scheduled"
+    monkeypatch.delenv("DISPATCH_POLICY", raising=False)
+    assert Engine(seed).policy.name == "replan-scheduled"
+    monkeypatch.setenv("DISPATCH_POLICY", "")
+    assert Engine(seed).policy.name == "replan-scheduled"
+    # the reference stays selectable, by name and through the environment
+    assert Engine(seed, policy="reference").policy.name == "reference"
+    monkeypatch.setenv("DISPATCH_POLICY", "reference")
+    assert Engine(seed).policy.name == "reference"
+    monkeypatch.setenv("DISPATCH_POLICY", "replan-scheduled")
+    assert Engine(seed).policy.name == "replan-scheduled"
+    monkeypatch.setenv("DISPATCH_POLICY", "idle-takes-over")     # not carried into stage 2 (I9)
+    with pytest.raises(ValueError):
+        Engine(seed)
+
+
+# --------------------------------------------------------------------------- lists, ledger, copies
+
+def test_list_orders_and_ledger_paging():
+    engine = Engine(make_seed({"r1": ((10, 10), 600)}, {"c1": (10, 10), "c2": (12, 10)}),
+                    policy="reference")
+    ids = [place(engine, "r1", xy(10, 10), 5000, at)[1]["order"]["order_id"] for at in (0, 5, 5, 9)]
+    assert ids == ["o000001", "o000002", "o000003", "o000004"]
+    page = engine.list_orders(limit=2)
+    assert [o["order_id"] for o in page["orders"]] == ids[:2] and page["has_more"] is True
+    page = engine.list_orders(limit=2, after=ids[1])
+    assert [o["order_id"] for o in page["orders"]] == ids[2:] and page["has_more"] is False
+    assert engine.list_orders(after="o424242") is None
+    assert engine.ledger(after="o000777") is None
+    assert engine.ledger() == {"entries": [], "has_more": False}
+
+
+def test_reads_return_copies():
+    engine = Engine(make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)}), policy="reference")
+    oid = place(engine, "r1", xy(30, 18), 8400, 3605)[1]["order"]["order_id"]
+    engine.get_order(oid)["dropoff"]["x"] = 0
+    c = engine.get_courier("c1")
+    c["location"]["x"] = 0
+    c["order_ids"].append("x")
+    c["route"].append("x")
+    engine.list_couriers()["couriers"][0]["route"][0]["action"] = "dropoff"
+    engine.get_order(oid, as_of=3605)["dropoff"]["y"] = 0
+    assert engine.get_order(oid)["dropoff"] == xy(30, 18)
+    assert engine.get_courier("c1")["location"]["x"] == 3
+    assert engine.get_courier("c1")["order_ids"] == [oid]
+    assert engine.get_courier("c1")["route"] == [P(oid), D(oid)]
+    assert engine.get_order("nope") is None and engine.get_courier("nope") is None
+
+
+# --------------------------------------------------------------------------- state
+
+def test_state_round_trip_mid_day_gives_identical_later_behaviour():
+    rng = random.Random(11)
+    seed = random_world(rng, 40, 25, caps=(1, 4))
+    orders = random_orders(rng, seed, 900, day=8 * 3600)
+    end = 8 * 3600 + 7200
+    sim_a = Sim(Engine(seed, policy="reference"), orders)
+    sim_a.run_until(4 * 3600 + 17)
+    state = json.loads(json.dumps(sim_a.engine.to_state()))
+    assert state["version"] == 3
+    sim_b = Sim(Engine.from_state(state), orders)
+    sim_b.set_state(sim_a.state())
+    assert sim_b.engine.to_state() == sim_a.engine.to_state()
+    mark = len(sim_a.log)
+    sim_a.run_until(end)
+    sim_b.run_until(end)
+    assert sim_a.log[mark:] == sim_b.log and len(sim_b.log) > 100
+    assert sim_b.engine.to_state() == sim_a.engine.to_state()
+
+
+def test_from_state_rejects_foreign_documents():
+    for doc in ({}, {"version": 2}, {"version": 99}, [], {"version": 2, "seed": 3}, {"version": 1}):
+        with pytest.raises(ValueError):
+            Engine.from_state(doc)
+    engine = Engine(make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)}, caps={"c1": 2}), policy="reference")
+    place(engine, "r1", xy(30, 18), 8400, 3605)
+    good = engine.to_state()
+    for mutate in (
+        lambda s: s["couriers"][0].update(route=[]),
+        lambda s: s["couriers"][0].update(departed_at=None),
+        lambda s: s["couriers"][0].update(order_ids=[]),
+        lambda s: s["policy"]["state"]["plans"].update(c1=[]),
+        lambda s: s["pay"].append(["o000001", 5]),
+    ):
+        doc = copy.deepcopy(good)
+        mutate(doc)
+        with pytest.raises(ValueError):
+            Engine.from_state(doc)
+
+
+def load_stage1_engine():
+    """The frozen stage-1 engine, imported from stage-1/app under another package name."""
+    name = "stage1_app"
+    if name not in sys.modules:
+        root = STAGE_DIR.parent / "stage-1" / "app"
+        spec = importlib.util.spec_from_file_location(name, root / "__init__.py",
+                                                      submodule_search_locations=[str(root)])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return importlib.import_module(name + ".engine").Engine
+
+
+def without_routes(log):
+    out = []
+    for entry in log:
+        body = entry[-1]
+        if isinstance(body, dict) and "routes" in body:
+            body = {k: v for k, v in body.items() if k != "routes"}
+            if "order" in body:
+                body["order"] = {k: v for k, v in body["order"].items() if k not in ("eta", "scheduled_for")}
+            if "courier" in body:
+                c = body["courier"]
+                body["courier"] = {k: c[k] for k in ("courier_id", "status", "location", "order_id",
+                                                     "delivered_count")}
+        out.append(entry[:-1] + (body,))
+    return out
+
+
+def test_capacity_one_day_matches_the_frozen_stage_one_reference():
+    Stage1Engine = load_stage1_engine()
+    rng = random.Random(12)
+    seed = random_world(rng, 30, 15, 50, 350)
+    orders = random_orders(rng, seed, 700, day=6 * 3600, reach=30)
+    seed1 = copy.deepcopy(seed)
+    for c in seed1["couriers"]:
+        c.pop("capacity")
+    sim1 = Sim(Stage1Engine(seed1, policy="reference"), orders)
+    sim2 = Sim(Engine(seed, policy="reference"), orders)
+    sim1.run_until(6 * 3600 + 7200)
+    sim2.run_until(6 * 3600 + 7200)
+    assert without_routes(sim2.log) == sim1.log
+    assert sim2.engine.ledger(limit=10 ** 9) == sim1.engine.ledger(limit=10 ** 9)
+    assert sim2.engine.summary() == sim1.engine.summary()
+
+
+def test_stage_one_state_converts_and_the_day_continues():
+    Stage1Engine = load_stage1_engine()
+    rng = random.Random(13)
+    seed = random_world(rng, 30, 15, 50, 350)
+    orders = random_orders(rng, seed, 800, day=6 * 3600, reach=30)
+    seed1 = copy.deepcopy(seed)
+    for c in seed1["couriers"]:
+        c.pop("capacity")
+    sim1 = Sim(Stage1Engine(seed1, policy="reference"), orders)
+    # Cut the day where couriers are in every state and some stage-1 queue is not empty.
+    for cut in range(3600 + 7, 6 * 3600, 307):
+        sim1.run_until(cut)
+        state1 = json.loads(json.dumps(sim1.engine.to_state()))
+        statuses = [c["status"] for c in state1["couriers"]]
+        if ("to_pickup" in statuses and "to_dropoff" in statuses and "idle" in statuses
+                and any(state1["policy"]["state"]["queues"].values())):
+            break
+    else:
+        pytest.fail("no cut with every courier state and a queued order")
+    assert state1["version"] == 1
+
+    engine = Engine.from_state(state1, policy="reference")
+    for c1 in state1["couriers"]:
+        c2 = engine.get_courier(c1["courier_id"])
+        assert c2["capacity"] == 1
+        assert {k: c2[k] for k in ("courier_id", "status", "location", "order_id", "delivered_count")} == c1
+        oid = c1["order_id"]
+        assert c2["order_ids"] == ([] if oid is None else [oid])
+        order = engine.get_order(oid) if oid else None
+        if c1["status"] == "to_pickup":
+            assert c2["route"] == [P(oid), D(oid)]
+            assert engine.couriers[c1["courier_id"]]["departed_at"] == order["dispatched_at"]
+        elif c1["status"] == "to_dropoff":
+            assert c2["route"] == [D(oid)]
+            assert engine.couriers[c1["courier_id"]]["departed_at"] == order["picked_up_at"]
+        queue = state1["policy"]["state"]["queues"][c1["courier_id"]]
+        tail = [stop for q in queue for stop in ((q, "pickup"), (q, "dropoff"))]
+        assert engine.policy.plans[c1["courier_id"]][len(c2["route"]):] == tail
+    assert engine.ledger(limit=10 ** 9) == sim1.engine.ledger(limit=10 ** 9)
+    assert engine.summary() == sim1.engine.summary()
+    check_invariants(engine)
+
+    # The day continues the same way in both, and the converted engine round-trips as version 3.
+    sim2 = Sim(engine, orders)
+    sim2.set_state(sim1.state())
+    mark = len(sim1.log)
+    sim1.run_until(6 * 3600 + 7200)
+    sim2.run_until(6 * 3600 + 7200)
+    assert without_routes(sim2.log) == sim1.log[mark:] and len(sim2.log) > 100
+    assert engine.ledger(limit=10 ** 9) == sim1.engine.ledger(limit=10 ** 9)
+    assert engine.summary() == sim1.engine.summary()
+    assert Engine.from_state(json.loads(json.dumps(engine.to_state()))).to_state() == engine.to_state()
+
+
+def stage1_state_with_an_unqueued_order(tick_past_promise):
+    """A stage-1 state where c1 is on its way to A and B is accepted, undispatched and (after the
+    edit) in no queue. With tick_past_promise the day is past B's promised_by."""
+    Stage1Engine = load_stage1_engine()
+    seed = make_seed({"r1": ((10, 10), 600)}, {"c1": (10, 10)})
+    e1 = Stage1Engine(seed, policy="reference")
+    a = e1.place_order("u1", "r1", xy(10, 10), 5000, 0)[1]["order"]["order_id"]
+    b = e1.place_order("u1", "r1", xy(10, 10), 5000, 1)[1]["order"]
+    if tick_past_promise:
+        assert e1.tick(b["promised_by"] + 1)[1]["dispatches"] == []   # c1 is not idle
+    state = json.loads(json.dumps(e1.to_state()))
+    assert state["policy"]["state"]["queues"] == {"c1": [b["order_id"]]}
+    state["policy"]["state"]["queues"] = {"c1": []}
+    return state, a, b
+
+
+def test_upgrade_places_an_accepted_stage_one_order_that_is_in_no_queue():
+    state, a, b = stage1_state_with_an_unqueued_order(tick_past_promise=False)
+    engine = Engine.from_state(state, policy="reference")
+    assert engine.policy.plans["c1"] == [(a, "pickup"), (a, "dropoff"),
+                                         (b["order_id"], "pickup"), (b["order_id"], "dropoff")]
+    assert engine.policy.unplanned() == []
+
+
+def test_upgrade_leaves_an_order_no_plan_can_take_to_the_net():
+    state, a, b = stage1_state_with_an_unqueued_order(tick_past_promise=True)
+    engine = Engine.from_state(state, policy="reference")
+    bid = b["order_id"]
+    assert engine.policy.unplanned() == [bid]          # it would leave after promised_by
+    assert engine.get_order(bid)["status"] == "placed"
+    at = b["promised_by"] + 2
+    assert engine.report("c1", "picked_up", a, at)[1]["dispatches"] == []
+    body = engine.report("c1", "delivered", a, at)[1]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": bid}]
+    assert engine.stats()["net_dispatches"] == 1
+    check_invariants(engine)
+    assert Engine.from_state(json.loads(json.dumps(engine.to_state()))).to_state() == engine.to_state()
+
+
+def test_courier_id_ties_compare_as_strings():
+    # c10 and c2 are equally placed; "c10" < "c2" as strings.
+    engine = Engine(make_seed({"r1": ((100, 100), 600)}, {"c2": (100, 100), "c10": (100, 100)}),
+                    policy="reference")
+    body = place(engine, "r1", xy(110, 100), 5000, 0)[1]
+    assert body["dispatches"] == [{"courier_id": "c10", "order_id": body["order"]["order_id"]}]
+    assert [c["courier_id"] for c in engine.list_couriers()["couriers"]] == ["c10", "c2"]
+
+
+def test_summary_as_of_max_at_is_byte_identical_and_pay_survives_a_mid_leg_round_trip():
+    rng = random.Random(17)
+    seed = random_world(rng, 15, 8, 150, 250, caps=(2, 4))
+    sim = Sim(Engine(seed, policy="reference"), random_orders(rng, seed, 300, day=2 * 3600, reach=20))
+    sim.run_until(3600 + 11)
+    engine = sim.engine
+    assert json.dumps(engine.summary(as_of=engine.max_at)) == json.dumps(engine.summary())
+    state = json.loads(json.dumps(engine.to_state()))
+    assert any(p > 0 for _, p in state["pay"])           # orders with shared pay mid-leg
+    assert any(c["departed_at"] is not None for c in state["couriers"])
+    again = Engine.from_state(state)
+    assert again._pay == engine._pay and again.to_state() == engine.to_state()
+
+
+DETERMINISM_SCRIPT = r"""
+import hashlib, json, random, sys
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+import test_engine as t
+rng = random.Random(5)
+seed = t.random_shifts(rng, t.random_world(rng, 25, 15, caps=(1, 4), traffic=t.RUSH), day=4 * 3600)
+sim = t.Sim(t.Engine(seed, policy="reference"), t.random_orders(rng, seed, 400, day=4 * 3600, scheduled=0.2))
+sim.run_until(4 * 3600 + 7200)
+blob = json.dumps([sim.engine.to_state(), [e for e in sim.log]], sort_keys=True)
+print(hashlib.sha256(blob.encode()).hexdigest())
+"""
+
+
+def test_same_calls_give_same_state_across_processes_and_hash_seeds():
+    digests = []
+    for hash_seed in ("1", "2", "random"):
+        env = dict(os.environ, PYTHONHASHSEED=hash_seed)
+        out = subprocess.run(
+            [sys.executable, "-c", DETERMINISM_SCRIPT, str(STAGE_DIR), str(Path(__file__).parent)],
+            env=env, capture_output=True, text=True, check=True, timeout=300,
+        )
+        digests.append(out.stdout.strip())
+    assert len(digests[0]) == 64 and len(set(digests)) == 1
+
+
+# --------------------------------------------------------------------------- stage 3 helpers
+
+STEPS = [{"from": 0, "seconds_per_block": 20}, {"from": 1000, "seconds_per_block": 40},
+         {"from": 2000, "seconds_per_block": 10}]
+
+
+def with_traffic(seed, table):
+    seed = copy.deepcopy(seed)
+    seed["traffic"] = copy.deepcopy(table)
+    return seed
+
+
+def with_shifts(seed, shifts):
+    """shifts: {courier_id: (start, end)}."""
+    seed = copy.deepcopy(seed)
+    for c in seed["couriers"]:
+        if c["courier_id"] in shifts:
+            start, end = shifts[c["courier_id"]]
+            c["shift"] = {"start": start, "end": end}
+    return seed
+
+
+def code(result):
+    return result[1]["error"]["code"]
+
+
+# --------------------------------------------------------------------------- J1, J2 traffic
+
+def test_traffic_rate_lookup_and_table_checks():
+    t = Traffic(STEPS)
+    # at == from takes the new entry
+    assert [t.rate(x) for x in (0, 999, 1000, 1999, 2000, 10 ** 6)] == [20, 20, 40, 40, 10, 10]
+    assert [t.floor_rate(x) for x in (0, 1500, 2500)] == [10, 10, 10] and not t.monotone
+    up = Traffic(RISING)
+    assert up.monotone and [up.floor_rate(x) for x in (0, 2400, 7000)] == [15, 25, 40]
+    assert Traffic().rate(12345) == 20 == Traffic(None).rate(0) and Traffic().monotone
+    for bad in ([], [{"from": 5, "seconds_per_block": 20}], [{"from": 0, "seconds_per_block": 4}],
+                [{"from": 0, "seconds_per_block": 121}],
+                [{"from": 0, "seconds_per_block": 20}, {"from": 0, "seconds_per_block": 30}],
+                [{"from": 0, "seconds_per_block": True}], [{"from": 0, "seconds_per_block": 20.0}]):
+        with pytest.raises(ValueError):
+            Traffic(bad)
+    seed = make_seed({"r1": ((0, 0), 600)}, {"c1": (0, 0)})
+    assert Engine(seed, policy="reference").rate(10 ** 6) == 20      # no table: 20 s all day
+
+
+def test_promise_uses_the_rate_at_ready_at_and_a_leg_keeps_its_departure_rate():
+    engine = Engine(with_traffic(make_seed({"r1": ((0, 0), 600)}, {"c1": (0, 30)}), STEPS), policy="reference")
+    o = place(engine, "r1", xy(10, 0), 9000, 500)[1]["order"]
+    # ready at 1100, when a block takes 40 s
+    assert o["ready_at"] == 1100 and o["promised_by"] == 1100 + 40 * 10 + 900
+    # c1 leaves (0, 30) at 500 at 20 s a block and keeps that rate past 1000: at r1 at 1100; it
+    # leaves r1 at 1100 at 40 s a block.
+    assert o["courier_id"] == "c1" and o["eta"] == 500 + 20 * 30 + 40 * 10 == 1500
+
+
+def test_pay_counts_blocks_whatever_the_rate():
+    seed = with_traffic(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}), [{"from": 0, "seconds_per_block": 50}])
+    engine = Engine(seed, policy="reference")
+    oid = place(engine, "r1", xy(7, 0), 9000, 0)[1]["order"]["order_id"]
+    assert engine.report("c1", "picked_up", oid, 0)[0] == 200
+    assert engine.report("c1", "delivered", oid, 350)[0] == 200
+    e = engine.ledger()["entries"][0]
+    assert (e["restaurant"], e["courier"], e["platform"]) == split_price(9000, 70) == (6300, 670, 2030)
+
+
+# --------------------------------------------------------------------------- J3 shifts
+
+def test_on_shift_boundaries_and_the_courier_record():
+    seed = with_shifts(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (1, 1)}), {"c1": (100, 200)})
+    engine = Engine(seed, policy="reference")
+    assert [engine.on_shift("c1", t) for t in (99, 100, 199, 200)] == [False, True, True, False]
+    assert engine.on_shift("c2", 10 ** 9)
+    assert engine.get_courier("c1")["shift"] == {"start": 100, "end": 200}
+    assert engine.get_courier("c2")["shift"] is None
+    for bad in ({"start": 5, "end": 5}, {"start": -1, "end": 5}, {"start": True, "end": 5}, {"start": 0, "end": 5.0}):
+        s = make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)})
+        s["couriers"][0]["shift"] = bad
+        with pytest.raises(ValueError):
+            Engine(s, policy="reference")
+
+
+def test_reference_plans_from_the_shift_start_and_dispatches_only_on_shift():
+    # c1 starts work at 1000 at r1. An order placed at 0 (ready at 300) is planned for it from 1000
+    # and dispatched by the first request at or after 1000.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 300)}, {"c1": (0, 0)}), {"c1": (1000, 5000)})
+    engine = Engine(seed, policy="reference")
+    body = place(engine, "r1", xy(10, 0), 9000, 0)[1]
+    oid = body["order"]["order_id"]
+    assert body["dispatches"] == [] and engine.policy.plans["c1"] == [(oid, "pickup"), (oid, "dropoff")]
+    assert engine.tick(999)[1]["dispatches"] == []
+    assert engine.tick(1000)[1]["dispatches"] == [{"courier_id": "c1", "order_id": oid}]
+    assert engine.get_order(oid)["dispatched_at"] == 1000 and engine.get_order(oid)["eta"] == 1200
+
+
+def test_reference_never_plans_a_pickup_left_for_at_or_after_the_shift_end_and_the_courier_keeps_its_orders():
+    seed = with_shifts(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}), {"c1": (0, 500)})
+    assert code(place(Engine(seed, policy="reference"), "r1", xy(1, 0), 9000, 500)) == "no_capacity"
+    engine = Engine(seed, policy="reference")
+    body = place(engine, "r1", xy(1, 0), 9000, 499)[1]     # it leaves at 499 < 500
+    oid = body["order"]["order_id"]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": oid}]
+    assert engine.tick(700)[0] == 200 and engine.get_courier("c1")["order_ids"] == [oid]
+    assert engine.report("c1", "picked_up", oid, 700)[0] == 200
+    assert engine.report("c1", "delivered", oid, 720)[0] == 200
+    assert engine.get_courier("c1")["delivered_count"] == 1
+
+
+def test_rule_4_net_only_uses_idle_couriers_on_shift_at_the_request_at(script_engine):
+    base = make_seed({"r1": ((10, 10), 0)}, {"c1": (10, 10), "c2": (300, 300)})
+    engine = script_engine(with_shifts(base, {"c1": (0, 100)}))
+    oid = place(engine, "r1", xy(10, 10), 5000, 0)[1]["order"]["order_id"]
+    promised = engine.get_order(oid)["promised_by"]
+    # c1 is nearer but off shift
+    assert engine.tick(promised + 1)[1]["dispatches"] == [{"courier_id": "c2", "order_id": oid}]
+    engine = script_engine(with_shifts(base, {"c1": (0, 100), "c2": (0, 100)}))
+    place(engine, "r1", xy(10, 10), 5000, 0)
+    assert engine.tick(promised + 1)[1]["dispatches"] == []    # nobody is on shift
+
+
+def test_engine_refuses_a_policy_dispatch_to_a_courier_off_shift(script_engine):
+    engine = script_engine(with_shifts(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}), {"c1": (0, 100)}))
+    oid = place(engine, "r1", xy(1, 0), 5000, 0)[1]["order"]["order_id"]
+    engine.policy.script = [([("c1", oid)], {})]
+    with pytest.raises(RuntimeError):
+        engine.tick(100)
+
+
+def test_eligibility_is_on_shift_at_both_the_request_at_and_T():
+    seed = with_shifts(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (1, 1)}), {"c1": (100, 200)})
+    engine = Engine(seed, policy="reference")
+    cases = {(100, 100): True, (99, 100): False, (100, 199): True, (100, 200): False,
+             (150, 250): False, (50, 150): False, (199, 199): True}
+    assert {k: engine.eligible("c1", *k) for k in cases} == cases
+    assert engine.eligible("c2", 0, 10 ** 9)
+
+
+def late_report_day(shift_end):
+    # c1 (capacity 1) works from 0 to shift_end and holds A; B is planned after A and is past its
+    # promised_by (1050) once a tick at 1500 makes T = 1500. Then c1 reports A's delivery late, at 900.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}), {"c1": (0, shift_end)})
+    engine = Engine(seed, policy="reference")
+    a = place(engine, "r1", xy(5, 0), 9000, 0)[1]["order"]["order_id"]
+    assert engine.report("c1", "picked_up", a, 0)[0] == 200
+    b = place(engine, "r1", xy(0, 5), 9000, 50)[1]
+    bid = b["order"]["order_id"]
+    assert b["dispatches"] == [] and engine.policy.plans["c1"][-2:] == [(bid, "pickup"), (bid, "dropoff")]
+    assert engine.get_order(bid)["promised_by"] == 1050
+    assert engine.tick(1500)[1]["dispatches"] == []
+    status, body = engine.report("c1", "delivered", a, 900)
+    assert status == 200 and engine.max_at == 1500 and engine.get_order(a)["delivered_at"] == 900
+    assert body["courier"]["location"] == xy(5, 0)
+    return engine, body, bid
+
+
+def test_k1_a_late_report_dispatches_at_T_to_a_courier_on_shift_at_both_its_at_and_T():
+    engine, body, bid = late_report_day(2000)
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": bid}]
+    assert engine.get_order(bid)["dispatched_at"] == 1500
+    assert engine.couriers["c1"]["departed_at"] == 1500
+    assert engine.get_order(bid)["eta"] == 1500 + 20 * 5 + 20 * 5
+
+
+def test_k1_a_late_report_dispatches_nothing_to_a_courier_whose_shift_ends_between_its_at_and_T():
+    # c1 was on shift at 900 but not at T = 1500: neither the policy nor the rule-4 net (B is
+    # overdue and c1 is idle) dispatches to it. B stays planned and undispatched.
+    engine, body, bid = late_report_day(1000)
+    assert body["dispatches"] == [] and body["routes"] == [{"courier_id": "c1", "stops": []}]
+    assert engine.get_order(bid)["status"] == "placed" and engine.couriers["c1"]["departed_at"] is None
+    assert engine.policy.plans["c1"] == [(bid, "pickup"), (bid, "dropoff")]
+    assert engine._net_dispatches == 0
+
+
+def k1_script_day(script_engine, c2_shift):
+    # c1 (no shift) holds A, picked up at 20; B is scheduled (not overdue at T = 1500). c2 has a
+    # shift. A tick at 1500, then c1's late delivery of A at 900, whose response the script makes
+    # dispatch B to c2.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (1, 0)}), {"c2": c2_shift})
+    engine = script_engine(seed)
+    a = place(engine, "r1", xy(5, 0), 9000, 0)[1]["order"]["order_id"]
+    engine.policy.script = [([("c1", a)], {})]
+    assert engine.tick(10)[1]["dispatches"] == [{"courier_id": "c1", "order_id": a}]
+    assert engine.report("c1", "picked_up", a, 20)[0] == 200
+    b = place(engine, "r1", xy(0, 5), 9000, 30, scheduled_for=4000)[1]["order"]["order_id"]
+    assert engine.tick(1500)[1]["dispatches"] == []
+    engine.policy.script = [([("c2", b)], {})]
+    return engine, a, b
+
+
+def test_k1_engine_refuses_a_late_report_dispatch_to_a_courier_not_on_shift_at_both(script_engine):
+    for shift in ((1200, 5000), (0, 1400)):     # starts after the report's at; ends before T
+        engine, a, b = k1_script_day(script_engine, shift)
+        with pytest.raises(RuntimeError):
+            engine.report("c1", "delivered", a, 900)
+    engine, a, b = k1_script_day(script_engine, (900, 1501))
+    status, body = engine.report("c1", "delivered", a, 900)
+    assert status == 200 and body["dispatches"] == [{"courier_id": "c2", "order_id": b}]
+    assert engine.get_order(b)["dispatched_at"] == 1500
+
+
+def test_k1_the_net_after_a_late_report_uses_only_couriers_on_shift_at_both(script_engine):
+    # c1 delivers its only order late (at 900, T = 1500) and is idle; B is overdue.
+    for end, net in ((1000, []), (1501, ["c1"])):
+        seed = with_shifts(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (300, 300)}),
+                           {"c1": (0, end), "c2": (0, 1000)})
+        engine = script_engine(seed)
+        a = place(engine, "r1", xy(5, 0), 9000, 0)[1]["order"]["order_id"]
+        engine.policy.script = [([("c1", a)], {})]
+        engine.tick(0)
+        assert engine.report("c1", "picked_up", a, 0)[0] == 200
+        b = place(engine, "r1", xy(0, 5), 9000, 50)[1]["order"]["order_id"]
+        assert engine.tick(1500)[1]["dispatches"] == []     # c1 holds A; c2 is off shift
+        status, body = engine.report("c1", "delivered", a, 900)
+        assert status == 200
+        assert [d["courier_id"] for d in body["dispatches"]] == net
+        assert engine.policy.net == [(cid, b) for cid in net]
+
+
+def test_k7_a_late_report_sets_the_courier_out_from_its_stop_at_T_without_a_dispatch():
+    engine = Engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}, caps={"c1": 2}), policy="reference")
+    a = place(engine, "r1", xy(5, 0), 9000, 0)[1]
+    b = place(engine, "r1", xy(0, 5), 9000, 0)[1]
+    assert len(a["dispatches"]) == 1 and len(b["dispatches"]) == 1
+    for oid in (a["order"]["order_id"], b["order"]["order_id"]):
+        assert engine.report("c1", "picked_up", oid, 0)[0] == 200
+    first, second = [oid for oid, _ in engine.couriers["c1"]["route"]]
+    assert engine.tick(1500)[0] == 200
+    status, body = engine.report("c1", "delivered", first, 100)
+    assert status == 200 and body["dispatches"] == []
+    assert body["routes"] == [{"courier_id": "c1", "stops": [D(second)]}]
+    assert engine.couriers["c1"]["departed_at"] == 1500
+    assert body["courier"]["location"] == engine.get_order(first)["dropoff"]
+    assert engine.get_order(second)["eta"] == 1500 + 20 * 10
+
+
+def test_k2_a_held_pickup_left_for_at_or_after_the_shift_end_makes_the_plan_impossible(monkeypatch):
+    # c1 (capacity 3) works until 500. At 0 it is dispatched A (r2, 20 blocks east) and then B
+    # (r1, at its start): route [A P, A D, B P, B D], leaving A's drop-off for B's pickup at 420.
+    # At 490 it has not reported A's pickup, so A's drop-off is made at 510 at the earliest and it
+    # would leave for the held B's pickup at 510 >= 500: the plan is impossible (K2), and under R6
+    # c1 takes no order. C (at r2, where c1 is) is refused; c2 is too far. Without K2 (a held
+    # pickup limited by promised_by only, 920) c1 would take C. c1's route still runs.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 0), "r2": ((20, 0), 0)},
+                                 {"c1": (0, 0), "c2": (300, 300)}, caps={"c1": 3}), {"c1": (0, 500)})
+    monkeypatch.setitem(policy_module.POLICIES, UnprunedReferencePolicy.name, UnprunedReferencePolicy)
+    for policy in ("reference", UnprunedReferencePolicy.name):
+        engine = Engine(seed, policy=policy)
+        a = place(engine, "r2", xy(20, 1), 9000, 0)[1]
+        b = place(engine, "r1", xy(0, 1), 9000, 0)[1]
+        aid, bid = a["order"]["order_id"], b["order"]["order_id"]
+        assert [d["courier_id"] for d in a["dispatches"] + b["dispatches"]] == ["c1", "c1"]
+        assert engine.couriers["c1"]["route"] == [(aid, "pickup"), (aid, "dropoff"), (bid, "pickup"), (bid, "dropoff")]
+        assert engine.tick(490)[0] == 200
+        assert code(place(engine, "r2", xy(20, 1), 9000, 490)) == "no_capacity"
+        assert engine.report("c1", "picked_up", aid, 495)[0] == 200
+        assert engine.report("c1", "delivered", aid, 515)[0] == 200
+        assert engine.couriers["c1"]["route"] == [(bid, "pickup"), (bid, "dropoff")]
+        assert engine.report("c1", "picked_up", bid, 935)[0] == 200
+        assert engine.report("c1", "delivered", bid, 955)[0] == 200
+        assert engine.get_courier("c1")["delivered_count"] == 2
+
+
+def test_k2_without_the_held_order_the_same_order_is_accepted():
+    # Control for the K2 test: the same day without B; C fits in before 500 and is accepted.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 0), "r2": ((20, 0), 0)},
+                                 {"c1": (0, 0), "c2": (300, 300)}, caps={"c1": 3}), {"c1": (0, 500)})
+    engine = Engine(seed, policy="reference")
+    aid = place(engine, "r2", xy(20, 1), 9000, 0)[1]["order"]["order_id"]
+    assert engine.tick(490)[0] == 200
+    status, body = place(engine, "r2", xy(20, 1), 9000, 490)
+    assert status == 201 and body["dispatches"] == [{"courier_id": "c1", "order_id": body["order"]["order_id"]}]
+    assert engine.couriers["c1"]["route"][0] == (aid, "pickup")
+
+
+def test_the_policy_is_told_the_request_at_and_T(script_engine):
+    engine = script_engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}))
+    oid = place(engine, "r1", xy(1, 0), 5000, 0)[1]["order"]["order_id"]
+    engine.policy.script = [([("c1", oid)], {})]
+    engine.tick(10)
+    engine.tick(400)
+    engine.report("c1", "picked_up", oid, 20)
+    assert engine.policy.calls[-1] == (400, "c1") and engine.policy.request_ats[-1] == 20
+
+
+# --------------------------------------------------------------------------- J4 scheduled orders
+
+def test_scheduled_order_ready_at_promise_window_and_validation():
+    engine = Engine(with_traffic(make_seed({"r1": ((0, 0), 600)}, {"c1": (0, 0)}), STEPS), policy="reference")
+    for bad in (699, True, 700.0, "700"):
+        assert code(place(engine, "r1", xy(4, 0), 9000, 100, scheduled_for=bad)) == "validation_failed"
+    body = place(engine, "r1", xy(4, 0), 9000, 100, scheduled_for=4000)[1]
+    o = body["order"]
+    oid = o["order_id"]
+    assert o["scheduled_for"] == 4000 and o["ready_at"] == 4000 and o["placed_at"] == 100
+    assert o["promised_by"] == 4000 + 10 * 4 + 900          # the rate at ready_at
+    assert body["dispatches"] == [] and o["status"] == "placed" and o["eta"] is None
+    assert engine.tick(2199)[1]["dispatches"] == []          # T < ready_at - 1800
+    assert engine.tick(2200)[1]["dispatches"] == [{"courier_id": "c1", "order_id": oid}]
+    assert engine.get_order(oid)["dispatched_at"] == 2200 and engine.get_order(oid)["eta"] == 4040
+    # The body check comes before stale_time; at + prep_seconds is the earliest allowed time (it
+    # passes the check; c1 is busy until 4040, too late for a promise at 3740).
+    assert code(place(engine, "r1", xy(4, 0), 9000, 50, scheduled_for=60)) == "validation_failed"
+    assert code(place(engine, "r1", xy(4, 0), 9000, 50, scheduled_for=5000)) == "stale_time"
+    assert code(place(engine, "r1", xy(4, 0), 9000, 2200, scheduled_for=2800)) == "no_capacity"
+
+
+def test_dispatch_passes_over_a_planned_order_outside_the_window():
+    engine = Engine(make_seed({"r1": ((0, 0), 300)}, {"c1": (0, 0)}, caps={"c1": 2}), policy="reference")
+    s = place(engine, "r1", xy(1, 0), 9000, 0, scheduled_for=5000)[1]
+    n = place(engine, "r1", xy(2, 0), 9000, 0, scheduled_for=2000)[1]
+    sid, nid = s["order"]["order_id"], n["order"]["order_id"]
+    assert s["dispatches"] == [] and n["dispatches"] == []
+    # Put S first in the plan: the dispatch step passes over it and takes N, the courier's route
+    # is N's stops, and N's pickup moves to the front of the plan (D1).
+    engine.policy.plans["c1"] = [(sid, "pickup"), (sid, "dropoff"), (nid, "pickup"), (nid, "dropoff")]
+    engine.policy._drop_comp("c1")
+    assert engine.tick(199)[1]["dispatches"] == []
+    body = engine.tick(200)[1]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": nid}]
+    assert body["routes"] == [{"courier_id": "c1", "stops": [P(nid), D(nid)]}]
+    assert engine.policy.plans["c1"] == [(nid, "pickup"), (sid, "pickup"), (sid, "dropoff"), (nid, "dropoff")]
+    assert engine.tick(3200)[1]["dispatches"] == [{"courier_id": "c1", "order_id": sid}]
+    check_invariants(engine)
+
+
+# --------------------------------------------------------------------------- J5 late reports
+
+def test_late_report_stale_rules_and_effects_at_its_own_at():
+    engine = Engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (0, 0)}), policy="reference")
+    a = place(engine, "r1", xy(5, 0), 9000, 100)[1]["order"]
+    oid = a["order_id"]
+    assert a["courier_id"] == "c1" and a["dispatched_at"] == 100
+    assert engine.tick(1000)[0] == 200
+    before = engine.to_state()
+    assert code(engine.report("c1", "picked_up", oid, 99)) == "stale_time"     # below dispatched_at
+    assert code(engine.report("c2", "picked_up", oid, 99)) == "stale_time"     # the order's, whoever reports
+    assert code(engine.tick(999)) == "stale_time" and code(place(engine, "r1", xy(1, 0), 9000, 999)) == "stale_time"
+    assert engine.to_state() == before
+    status, body = engine.report("c1", "picked_up", oid, 100)
+    assert status == 200 and engine.get_order(oid)["picked_up_at"] == 100 and engine.max_at == 1000
+    assert body["courier"]["location"] == xy(0, 0)
+    assert code(engine.report("c1", "delivered", oid, 99)) == "stale_time"     # below its previous report
+    status, body = engine.report("c1", "delivered", oid, 200)
+    assert status == 200 and engine.get_order(oid)["delivered_at"] == 200 and engine.max_at == 1000
+    assert body["courier"]["location"] == xy(5, 0) and engine.summary()["at"] == 1000
+    # The same at as the previous report is not lower than it.
+    b = place(engine, "r1", xy(0, 0), 9000, 1000)[1]["order"]["order_id"]
+    holder = engine.get_order(b)["courier_id"]
+    assert engine.report(holder, "picked_up", b, 1000)[0] == 200
+    assert engine.report(holder, "delivered", b, 1000)[0] == 200
+
+
+def test_not_ready_still_applies_to_a_late_pickup():
+    engine = Engine(make_seed({"r1": ((0, 0), 500)}, {"c1": (0, 0)}), policy="reference")
+    oid = place(engine, "r1", xy(5, 0), 9000, 0)[1]["order"]["order_id"]
+    engine.tick(900)
+    assert code(engine.report("c1", "picked_up", oid, 499)) == "not_ready"
+    assert engine.report("c1", "picked_up", oid, 500)[0] == 200
+
+
+def test_a_late_delivery_lifts_the_value_and_the_ledger_keeps_acceptance_order():
+    engine = Engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (0, 0)}), policy="reference")
+    a = place(engine, "r1", xy(40, 0), 9000, 0)[1]["order"]["order_id"]     # c1, promised 1700
+    b = place(engine, "r1", xy(0, 5), 8000, 0)[1]["order"]["order_id"]      # c2, promised 1000
+    assert engine.get_order(a)["courier_id"] == "c1" and engine.get_order(b)["courier_id"] == "c2"
+    engine.report("c2", "picked_up", b, 0)
+    engine.report("c2", "delivered", b, 1000)
+    engine.tick(4000)       # A is undelivered past promised_by + 1800: minus half its price
+    assert engine.summary()["value"] == 8000 - 4500
+    assert engine.report("c1", "picked_up", a, 0)[0] == 200
+    assert engine.report("c1", "delivered", a, 800)[0] == 200
+    s = engine.summary()
+    assert s["value"] == 9000 + 8000 and s["at"] == 4000 and s["delivered"] == 2
+    assert [e["order_id"] for e in engine.ledger()["entries"]] == [b, a]
+    # A read of the past follows the event times: at 900 A was delivered (800), B not yet (1000),
+    # though B comes first in the ledger.
+    s900 = engine.summary(as_of=900)
+    assert (s900["delivered"], s900["value"]) == (1, 9000)
+    assert s900["restaurant_total"] == engine.ledger()["entries"][1]["restaurant"]
+    assert engine.get_order(a, as_of=900)["status"] == "delivered"
+    assert engine.get_order(b, as_of=900)["status"] == "picked_up"
+
+
+def test_dispatches_in_a_late_report_response_are_made_at_T_and_the_courier_leaves_its_stop_then():
+    engine = Engine(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0)}), policy="reference")
+    a = place(engine, "r1", xy(5, 0), 9000, 0)[1]["order"]["order_id"]
+    b = place(engine, "r1", xy(0, 5), 9000, 10)[1]["order"]["order_id"]      # planned after A
+    assert engine.get_order(b)["status"] == "placed"
+    engine.tick(400)
+    engine.report("c1", "picked_up", a, 0)
+    status, body = engine.report("c1", "delivered", a, 100)
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": b}]
+    assert engine.get_order(b)["dispatched_at"] == 400 and engine.max_at == 400
+    assert engine.couriers["c1"]["departed_at"] == 400 and body["courier"]["location"] == xy(5, 0)
+    assert engine.get_order(b)["eta"] == 400 + 20 * 5 + 20 * 5
+    check_invariants(engine)
+
+
+# --------------------------------------------------------------------------- J6 eta
+
+def test_eta_waits_for_ready_at_is_floored_at_max_at_and_is_null_otherwise():
+    engine = Engine(make_seed({"r1": ((0, 0), 1000)}, {"c1": (0, 10)}), policy="reference")
+    o = place(engine, "r1", xy(3, 0), 9000, 0)[1]["order"]
+    oid = o["order_id"]
+    # leaves (0, 10) at 0: at r1 at 200, waits for ready_at 1000, 60 s on
+    assert o["eta"] == engine.get_order(oid)["eta"] == engine.list_orders()["orders"][0]["eta"] == 1060
+    engine.tick(1500)       # the pickup is not reported yet: made no earlier than max_at
+    assert engine.get_order(oid)["eta"] == 1560
+    assert engine.get_order(oid, as_of=1500)["eta"] is None and engine.get_order(oid, as_of=10)["eta"] is None
+    engine.report("c1", "picked_up", oid, 1500)
+    assert engine.get_order(oid)["eta"] == 1560
+    engine.tick(1600)
+    assert engine.get_order(oid)["eta"] == 1600
+    engine.report("c1", "delivered", oid, 1600)
+    assert engine.get_order(oid)["eta"] is None and engine.list_orders()["orders"][0]["eta"] is None
+
+
+def replay_etas(sim):
+    """J6 from the simulated couriers' own records: when and where each one set out, its route,
+    the traffic table, ready_at and max_at."""
+    engine = sim.engine
+    table = engine._seed.get("traffic")
+    out = {}
+    for cid, (t, loc) in sim.left.items():
+        x, y = loc["x"], loc["y"]
+        for oid, action in sim.route[cid]:
+            s = stop_loc(engine, oid, action)
+            t = max(t + table_rate(table, t) * (abs(x - s["x"]) + abs(y - s["y"])), engine.max_at)
+            if action == "pickup":
+                t = max(t, engine.orders[oid]["ready_at"])
+            else:
+                out[oid] = t
+            x, y = s["x"], s["y"]
+    return out
+
+
+@pytest.mark.parametrize("table", [RUSH, STEPS, None])
+def test_eta_matches_an_independent_replay_on_a_followed_day(table):
+    rng = random.Random(31)
+    seed = random_shifts(rng, random_world(rng, 15, 10, 100, 300, caps=(1, 3), traffic=table), day=4 * 3600)
+    engine = Engine(seed, policy="reference")
+    sim = Sim(engine, random_orders(rng, seed, 400, day=4 * 3600, reach=25, scheduled=0.2))
+    checked = [0]
+
+    def before(t):
+        if t > engine.max_at and rng.random() < 0.2:
+            expected = replay_etas(sim)
+            page = engine.list_orders(limit=10 ** 6)["orders"]
+            for o in page:
+                if o["status"] in ("dispatched", "picked_up"):
+                    assert o["eta"] == expected[o["order_id"]] == engine.get_order(o["order_id"])["eta"]
+                    checked[0] += 1
+                else:
+                    assert o["eta"] is None
+
+    sim.before = before
+    sim.run_until(4 * 3600 + 4 * 3600)
+    check_invariants(engine)
+    assert checked[0] > 200
+
+
+# --------------------------------------------------------------------------- J7 upgrades
+
+def load_stage2_engine():
+    """The frozen stage-2 engine, imported from stage-2/app under another package name."""
+    name = "stage2_app"
+    if name not in sys.modules:
+        root = STAGE_DIR.parent / "stage-2" / "app"
+        spec = importlib.util.spec_from_file_location(name, root / "__init__.py",
+                                                      submodule_search_locations=[str(root)])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return importlib.import_module(name + ".engine").Engine
+
+
+def without_stage3_fields(log):
+    """A log with the stage-3 fields taken out of order and courier objects."""
+    out = []
+    for entry in log:
+        body = entry[-1]
+        if isinstance(body, dict):
+            body = dict(body)
+            if "order" in body:
+                body["order"] = {k: v for k, v in body["order"].items() if k not in ("eta", "scheduled_for")}
+            if "courier" in body:
+                body["courier"] = {k: v for k, v in body["courier"].items() if k != "shift"}
+        out.append(entry[:-1] + (body,))
+    return out
+
+
+def test_a_day_without_stage_3_features_matches_the_frozen_stage_two_engine():
+    Stage2Engine = load_stage2_engine()
+    rng = random.Random(41)
+    seed = random_world(rng, 25, 12, 50, 350, caps=(1, 4))
+    orders = random_orders(rng, seed, 600, day=5 * 3600, reach=30)
+    sim2 = Sim(Stage2Engine(seed, policy="reference"), orders)
+    sim3 = Sim(Engine(seed, policy="reference"), orders)
+    sim2.run_until(5 * 3600 + 7200)
+    sim3.run_until(5 * 3600 + 7200)
+    assert without_stage3_fields(sim3.log) == sim2.log
+    assert sim3.engine.ledger(limit=10 ** 9) == sim2.engine.ledger(limit=10 ** 9)
+    assert sim3.engine.summary() == sim2.engine.summary()
+
+
+def test_stage_two_state_converts_and_the_day_continues():
+    Stage2Engine = load_stage2_engine()
+    rng = random.Random(42)
+    seed = random_world(rng, 25, 12, 50, 350, caps=(1, 4))
+    orders = random_orders(rng, seed, 700, day=5 * 3600, reach=30)
+    sim2 = Sim(Stage2Engine(seed, policy="reference"), orders)
+    sim2.run_until(2 * 3600 + 13)
+    state2 = json.loads(json.dumps(sim2.engine.to_state()))
+    assert state2["version"] == 2
+    assert any(c["departed_at"] is not None for c in state2["couriers"])
+    engine = Engine.from_state(state2)
+    assert engine.policy.to_state() == state2["policy"]["state"]
+    for c in state2["couriers"]:
+        internal = engine.couriers[c["courier_id"]]
+        assert internal["departed_at"] == c["departed_at"] and internal["shift"] is None
+        assert [list(s) for s in internal["route"]] == c["route"]
+    assert engine.traffic.table() == [{"from": 0, "seconds_per_block": 20}]
+    assert all(o["scheduled_for"] is None for o in engine.list_orders(limit=10 ** 6)["orders"])
+    assert engine.ledger(limit=10 ** 9) == sim2.engine.ledger(limit=10 ** 9)
+    assert engine.summary() == sim2.engine.summary()
+    check_invariants(engine)
+    sim3 = Sim(engine, orders)
+    sim3.set_state(sim2.state())
+    mark = len(sim2.log)
+    sim2.run_until(5 * 3600 + 7200)
+    sim3.run_until(5 * 3600 + 7200)
+    assert without_stage3_fields(sim3.log) == sim2.log[mark:] and len(sim3.log) > 100
+    assert engine.summary() == sim2.engine.summary()
+    again = json.loads(json.dumps(engine.to_state()))
+    assert again["version"] == 3 and Engine.from_state(again).to_state() == engine.to_state()
+
+
+def test_version_3_state_round_trips_with_traffic_shifts_scheduled_orders_and_late_reports():
+    engine = Engine(with_shifts(with_traffic(make_seed({"r1": ((0, 0), 0)}, {"c1": (0, 0), "c2": (9, 9)}),
+                                             STEPS), {"c2": (0, 3000)}), policy="reference")
+    a = place(engine, "r1", xy(5, 0), 9000, 0)[1]["order"]["order_id"]
+    place(engine, "r1", xy(3, 3), 7000, 10, scheduled_for=4000)
+    engine.tick(500)
+    engine.report("c1", "picked_up", a, 0)
+    state = json.loads(json.dumps(engine.to_state()))
+    assert state["version"] == 3 and all("eta" not in o for o in state["orders"])
+    again = Engine.from_state(state)
+    assert again.to_state() == engine.to_state()
+    assert again.couriers["c1"]["last_report_at"] == 0
+    assert code(again.report("c1", "delivered", a, -1 + 0)) == "stale_time"
+    for e in (engine, again):
+        assert e.report("c1", "delivered", a, 50)[0] == 200
+    assert again.to_state() == engine.to_state()
+    assert again.list_orders() == engine.list_orders()
+
+
+# --------------------------------------------------------------------------- J9 policy
+
+@pytest.mark.parametrize("world_seed, n_rest, n_cour, lo, hi, n_orders, span, reach, caps, table, shifts, scheduled", [
+    (51, 20, 10, 0, 399, 350, 4 * 3600, 40, (1, 4), RUSH, 0.7, 0.2),
+    (52, 8, 6, 150, 250, 350, 3 * 3600, 15, (1, 4), STEPS, 0.5, 0.3),     # falling rate
+    (53, 5, 4, 200, 205, 250, 2 * 3600, 2, (2, 4), RUSH, 0.0, 0.3),       # long plans
+    (54, 25, 12, 100, 300, 400, 4 * 3600, 30, (1, 2), RISING, 0.6, 0.1),  # monotone table
+    (55, 10, 6, 150, 250, 350, 3 * 3600, 20, (1, 1), None, 0.8, 0.2),     # capacity 1
+])
+def test_pruned_placement_matches_unpruned_reading_in_stage_3(monkeypatch, world_seed, n_rest, n_cour, lo, hi,
+                                                              n_orders, span, reach, caps, table, shifts,
+                                                              scheduled):
+    monkeypatch.setitem(policy_module.POLICIES, UnprunedReferencePolicy.name, UnprunedReferencePolicy)
+    rng = random.Random(world_seed)
+    seed = random_world(rng, n_rest, n_cour, lo, hi, caps=caps, traffic=table)
+    if shifts:
+        seed = random_shifts(rng, seed, share=shifts, day=span)
+    orders = random_orders(rng, seed, n_orders, day=span, reach=reach, scheduled=scheduled)
+    logs = []
+    for name in ("reference", UnprunedReferencePolicy.name):
+        sim = Sim(Engine(seed, policy=name), orders)
+        sim.run_until(span + 5 * 3600)
+        check_invariants(sim.engine)
+        logs.append(sim.log)
+    assert logs[0] == logs[1]
+    accepted = sum(1 for e in logs[0] if e[0] == "order" and e[-2] == 201)
+    print(f"\n[world {world_seed}] accepted {accepted} of {n_orders}")
+    assert accepted > 0
+
+
+def test_reference_dispatches_only_couriers_on_shift_on_a_followed_day():
+    rng = random.Random(61)
+    seed = random_shifts(rng, random_world(rng, 20, 12, 100, 300, caps=(1, 3), traffic=RUSH), day=4 * 3600)
+    engine = Engine(seed, policy="reference")
+    sim = Sim(engine, random_orders(rng, seed, 500, day=4 * 3600, reach=25, scheduled=0.25))
+    sim.run_until(4 * 3600 + 5 * 3600)
+    check_invariants(engine)
+    check_responses(sim.log)
+    n = 0
+    for entry in sim.log:
+        at = entry[-3] if entry[0] == "order" else entry[1] if entry[0] == "tick" else entry[4]
+        for d in entry[-1].get("dispatches", []):
+            assert engine.on_shift(d["courier_id"], at)
+            order = engine.orders[d["order_id"]]
+            assert order["dispatched_at"] == at and at >= order["ready_at"] - 1800
+            n += 1
+    assert n > 100
+
+
+# --------------------------------------------------------------------------- performance
+
+@pytest.mark.parametrize("label, lo, hi, span, reach, stage3", [
+    ("whole map, whole day", 0, 399, 86400, 40, False),
+    ("whole map, 4 h rush", 0, 399, 4 * 3600, 40, False),
+    ("100x100 city, 3 h rush", 150, 249, 3 * 3600, 20, False),
+    ("20x20 city, 2 h rush", 190, 209, 2 * 3600, 5, False),
+    ("100x100 city, 4 h, traffic, shifts, scheduled", 150, 249, 4 * 3600, 20, True),
+    ("20x20 city, 3 h, traffic, shifts, scheduled", 190, 209, 3 * 3600, 5, True),
+])
+def test_request_timing_at_largest_size(label, lo, hi, span, reach, stage3):
+    """200 couriers of capacity 1 to 4, 300 restaurants, 5000 orders, couriers following routes;
+    stage 3: a falling and rising traffic table, shifts for half the couriers, 15% scheduled."""
+    rng = random.Random(2026)
+    seed = random_world(rng, 300, 200, lo, hi, caps=(1, 4), traffic=RUSH if stage3 else None)
+    if stage3:
+        seed = random_shifts(rng, seed, share=0.5, day=span)
+    engine = Engine(seed, policy="reference")
+    sim = Sim(engine, random_orders(rng, seed, 5000, day=span, reach=reach, scheduled=0.15 if stage3 else 0.0),
+              check=False)
+    longest = [0]
+    original_dispatch = engine.policy.dispatch
+
+    def dispatch(at, reporter, request_at=None):
+        longest[0] = max(longest[0], max(len(p) for p in engine.policy.plans.values()))
+        return original_dispatch(at, reporter, request_at)
+
+    engine.policy.dispatch = dispatch
+    started = time.perf_counter()
+    sim.run_until(span + 4 * 3600)
+    total = time.perf_counter() - started
+    times = sorted(sim.place_times)
+    assert len(times) == 5000
+    mean = sum(times) / len(times)
+    p99 = times[int(0.99 * len(times))]
+    every = sorted(sim.request_times)
+    summary = engine.summary()
+    print(f"\n[{label}] place_order mean {mean * 1000:.2f} ms, p99 {p99 * 1000:.2f} ms, "
+          f"max {times[-1] * 1000:.2f} ms; any request max {every[-1] * 1000:.2f} ms; "
+          f"day {total:.1f} s; accepted {summary['accepted']}; delivered {summary['delivered']}; "
+          f"longest plan {longest[0]} stops; net {engine.stats()['net_dispatches']}")
+    check_invariants(engine)
+    assert summary["delivered"] == summary["accepted"]
+    assert mean < 0.05
+    assert every[-1] < 0.25
+
+
+# --------------------------------------------------------------------------- S3-E1 replan-scheduled
+
+def replan_day(world_seed, table=RUSH, shifts=0.6, scheduled=0.3, caps=(1, 3), n_orders=350,
+               span=4 * 3600):
+    rng = random.Random(world_seed)
+    seed = random_world(rng, 15, 8, 100, 300, caps=caps, traffic=table)
+    if shifts:
+        seed = random_shifts(rng, seed, share=shifts, day=span)
+    return seed, random_orders(rng, seed, n_orders, day=span, reach=25, scheduled=scheduled), span
+
+
+@pytest.mark.parametrize("world_seed, table, shifts, scheduled, caps", [
+    (71, RUSH, 0.6, 0.3, (1, 3)),
+    (72, STEPS, 0.5, 0.4, (1, 4)),      # falling rate
+    (73, RISING, 0.0, 0.3, (1, 2)),     # monotone table, no shifts
+    (74, None, 0.8, 0.3, (1, 1)),       # capacity 1
+])
+def test_replan_scheduled_pruned_matches_unpruned_reading(monkeypatch, world_seed, table, shifts,
+                                                          scheduled, caps):
+    monkeypatch.setitem(policy_module.POLICIES, UnprunedReplanScheduledPolicy.name,
+                        UnprunedReplanScheduledPolicy)
+    seed, orders, span = replan_day(world_seed, table, shifts, scheduled, caps)
+    logs = []
+    for name in ("replan-scheduled", UnprunedReplanScheduledPolicy.name, "reference"):
+        sim = Sim(Engine(seed, policy=name), orders)
+        sim.run_until(span + 5 * 3600)
+        check_invariants(sim.engine)
+        logs.append(sim.log)
+    assert logs[0] == logs[1]
+    print(f"\n[world {world_seed}] replan-scheduled differs from reference: {logs[0] != logs[2]}")
+
+
+def test_replan_scheduled_is_deterministic_and_its_state_round_trips():
+    seed, orders, span = replan_day(75)
+    end = span + 5 * 3600
+    a = Sim(Engine(seed, policy="replan-scheduled"), orders)
+    a.run_until(end)
+    b = Sim(Engine(seed, policy="replan-scheduled"), orders)
+    b.run_until(end)
+    assert a.log == b.log
+    # mid-day state (with orders already re-placed) round-trips and the day continues the same
+    sim_a = Sim(Engine(seed, policy="replan-scheduled"), orders)
+    sim_a.run_until(2 * 3600 + 17)
+    state = json.loads(json.dumps(sim_a.engine.to_state()))
+    assert state["policy"]["name"] == "replan-scheduled" and state["policy"]["state"]["replaced"]
+    sim_b = Sim(Engine.from_state(state), orders)
+    sim_b.set_state(sim_a.state())
+    assert sim_b.engine.to_state() == sim_a.engine.to_state()
+    mark = len(sim_a.log)
+    sim_a.run_until(end)
+    sim_b.run_until(end)
+    assert sim_a.log[mark:] == sim_b.log and len(sim_b.log) > 100
+    assert sim_b.engine.to_state() == sim_a.engine.to_state()
+    assert sim_a.log == a.log
+    # a reference state (no "replaced") loads into the new policy
+    ref = Sim(Engine(seed, policy="reference"), orders)
+    ref.run_until(3600)
+    state = json.loads(json.dumps(ref.engine.to_state()))
+    state["policy"]["name"] = "replan-scheduled"
+    assert Engine.from_state(state).policy.to_state()["replaced"] == []
+
+
+def test_replan_scheduled_moves_a_scheduled_order_when_its_window_opens():
+    # S (scheduled, ready 4000, promised 5100) is placed on c1 at 0: a tie with c2, whose shift
+    # starts at 2000, goes to c1. X (price 100000) then goes to c1 before S: X out to (0, 150)
+    # and back pushes S to 1260 s late (value 1200). When S's window opens (tick at 2200), c2
+    # makes it on time (value 4000 > 1200): it is moved to c2 and dispatched there. The
+    # reference leaves it on c1.
+    seed = with_shifts(make_seed({"r1": ((0, 0), 60)}, {"c1": (0, 0), "c2": (5, 0)}),
+                       {"c2": (2000, 30000)})
+    P, D = (lambda o: (o, "pickup")), (lambda o: (o, "dropoff"))    # plan stops are tuples
+    for name, moved in (("reference", False), ("replan-scheduled", True)):
+        engine = Engine(seed, policy=name)
+        s = place(engine, "r1", xy(10, 0), 4000, 0, scheduled_for=4000)[1]
+        assert s["dispatches"] == []
+        s = s["order"]["order_id"]
+        assert engine.policy.plans["c1"] == [P(s), D(s)]
+        status, body = place(engine, "r1", xy(0, 150), 100000, 100)
+        x = body["order"]["order_id"]
+        assert status == 201 and body["dispatches"] == [{"courier_id": "c1", "order_id": x}]
+        assert engine.policy.plans["c1"] == [P(x), D(x), P(s), D(s)]
+        assert engine.report("c1", "picked_up", x, 160)[0] == 200
+        assert engine.tick(2199)[1]["dispatches"] == []       # S's window opens at 2200
+        assert engine.policy.plans["c1"] == [D(x), P(s), D(s)]
+        body = engine.tick(2200)[1]
+        if moved:
+            assert body["dispatches"] == [{"courier_id": "c2", "order_id": s}]
+            assert engine.policy.plans == {"c1": [D(x)], "c2": [P(s), D(s)]}
+            assert engine.policy.to_state()["replaced"] == [s]
+        else:
+            assert body["dispatches"] == []
+            assert engine.policy.plans == {"c1": [D(x), P(s), D(s)], "c2": []}
+        # at most once: nothing moves again
+        plans = copy.deepcopy(engine.policy.plans)
+        engine.tick(2260)
+        assert engine.policy.plans == plans
+
+
+def test_replan_scheduled_keeps_an_order_when_no_courier_does_better():
+    # Only c1: re-placing S finds the same plan (r* == v_in - v_out), so it stays where it was.
+    seed = make_seed({"r1": ((0, 0), 60)}, {"c1": (0, 0)})
+    P, D = (lambda o: (o, "pickup")), (lambda o: (o, "dropoff"))
+    engine = Engine(seed, policy="replan-scheduled")
+    s = place(engine, "r1", xy(10, 0), 4000, 0, scheduled_for=4000)[1]["order"]["order_id"]
+    x = place(engine, "r1", xy(0, 150), 100000, 100)[1]["order"]["order_id"]
+    engine.report("c1", "picked_up", x, 160)
+    assert engine.tick(2200)[1]["dispatches"] == []
+    assert engine.policy.plans["c1"] == [D(x), P(s), D(s)]
+    assert engine.policy.to_state()["replaced"] == [s]
