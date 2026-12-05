@@ -104,6 +104,14 @@ def on_shift(courier, t):
     return shift is None or shift["start"] <= t < shift["end"]
 
 
+def eligible(courier, request_at, at):
+    """K1: a courier may be dispatched to in a response made at T = `at` to a request whose at is
+    `request_at` iff it is on shift at both: start <= request_at and T < end. Only a late report
+    has request_at < T; for every other request this is on_shift(courier, at)."""
+    shift = courier["shift"]
+    return shift is None or (shift["start"] <= request_at and at < shift["end"])
+
+
 def _policy_name(explicit):
     if explicit:
         return explicit
@@ -189,6 +197,9 @@ class Engine:
 
     def on_shift(self, courier_id, t):
         return on_shift(self.couriers[courier_id], t)
+
+    def eligible(self, courier_id, request_at, at):
+        return eligible(self.couriers[courier_id], request_at, at)
 
     def _new_order_id(self):
         return f"{ORDER_ID_PREFIX}{self._next_id:0{ORDER_ID_WIDTH}d}"
@@ -342,14 +353,14 @@ class Engine:
         return 200, {"dispatches": dispatches, "routes": routes}
 
     def _dispatch(self, courier_id, order_id, at, request_at):
-        """Invariants 1-3 and J3: an accepted, undispatched order to a courier on shift at the
-        request's at, holding fewer orders than its capacity. The order's pickup and dropoff go to
-        the end of the courier's route; dispatched_at is T."""
+        """Invariants 1-3, J3 and K1: an accepted, undispatched order to a courier on shift at both
+        the request's at and T, holding fewer orders than its capacity. The order's pickup and
+        dropoff go to the end of the courier's route; dispatched_at is T."""
         courier = self.couriers.get(courier_id)
         if (courier is None or order_id not in self._undispatched
                 or len(courier["order_ids"]) >= courier["capacity"]
-                or not on_shift(courier, request_at)):
-            # A policy bug; never answer with a dispatch that breaks §1 rules 1-3 or J3.
+                or not eligible(courier, request_at, at)):
+            # A policy bug; never answer with a dispatch that breaks §1 rules 1-3, J3 or K1.
             raise RuntimeError(f"invalid dispatch {courier_id} -> {order_id}")
         del self._undispatched[order_id]
         order = self.orders[order_id]
@@ -393,12 +404,13 @@ class Engine:
         (dispatched to, reordered, or the reporter, whose report removed a stop), with its full
         route after the response, in courier_id order.
 
-        Rule 4 (§1, stage 3 "Shifts", J3): no response leaves a courier who is on shift at the
-        request's at idle (holding no order) while an accepted order is undispatched with
-        promised_by < T. The net dispatches such orders, oldest promised_by first (then order_id),
-        each to the nearest such courier (blocks from the courier's location to the restaurant,
-        ties by courier_id), with the route [pickup, dropoff], and takes them out of the policy's
-        plans (contract I7). It is counted so the measurement can see it.
+        Rule 4 (§1, stage 3 "Shifts", J3, K1): no response leaves a courier who is eligible (on
+        shift at both the request's at and T) idle (holding no order) while an accepted order is
+        undispatched with promised_by < T. The net dispatches such orders, oldest promised_by
+        first (then order_id), each to the nearest such courier (blocks from the courier's
+        location to the restaurant, ties by courier_id), with the route [pickup, dropoff], and
+        takes them out of the policy's plans (contract I7). It is counted so the measurement can
+        see it. The net is not bound by the 1,800 s dispatch window (K7).
 
         A courier given a route here that was not on its way sets out now: departed_at = T, from
         its location (after a late report: the stop it reported).
@@ -427,7 +439,7 @@ class Engine:
         overdue = [oid for oid in self._undispatched if self.orders[oid]["promised_by"] < at]
         if overdue:
             idle = [cid for cid in self.courier_ids
-                    if not couriers[cid]["order_ids"] and on_shift(couriers[cid], request_at)]
+                    if not couriers[cid]["order_ids"] and eligible(couriers[cid], request_at, at)]
             overdue.sort(key=lambda oid: (self.orders[oid]["promised_by"], oid))
             for oid in overdue:
                 if not idle:

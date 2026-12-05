@@ -64,10 +64,11 @@ class ReferencePolicy:
       made travel(previous stop, stop, the time it left) after the previous one, a pickup no
       earlier than ready_at.
     - Impossible if more orders are on board than the capacity at any point, if it leaves for a
-      pickup after the order's promised_by, if it leaves for the pickup of an order it does not
-      hold at or after the end of its shift (J9 change 2; stops of held orders after the end are
-      allowed), or if any order would arrive more than 1,800 s late. The on-its-way first leg
-      has already left and is not re-checked.
+      pickup after the order's promised_by, if it leaves for any pickup in the plan, held or not,
+      at or after the end of its shift (J9 change 2, K2; dropoffs after the end are fine), or if
+      any order would arrive more than 1,800 s late. The on-its-way first leg has already left
+      and is not re-checked. Under R6 an impossible plan only blocks insertions on that courier;
+      its route still runs.
     - Value: the sum of the §9 values of the plan's orders at their dropoff times.
     - Placement: the new pickup at position i and dropoff at j > i of the new plan, both after
       the fixed first stop of a courier on its way, on every courier; rise = new value - old
@@ -75,11 +76,12 @@ class ReferencePolicy:
       position, then the earliest dropoff position. Accept iff 4 * rise >= 3 * price. A courier
       whose plan is impossible takes no order (R6).
     - Dispatch, after every successful mutation at T: each courier with room (holding fewer
-      orders than its capacity) that is on shift at the request's at, in courier_id order, is
-      dispatched its planned orders in plan order, passing over any with T < ready_at - 1800, up
-      to its room (J9 change 3). A courier off shift is dispatched nothing; its planned orders
-      wait. The route of a courier dispatched to, and of the reporter, becomes the plan's stops
-      of the orders it holds, in plan order.
+      orders than its capacity) that is eligible, on shift at both the request's at r and T
+      (start <= r and T < end, K1), in courier_id order, is dispatched its planned orders in plan
+      order, passing over any with T < ready_at - 1800, up to its room (J9 change 3, K7). A
+      courier that is not eligible is dispatched nothing; its planned orders wait. The route of
+      a courier dispatched to, and of the reporter, becomes the plan's stops of the orders it
+      holds, in plan order.
     - D1: when a route's first stop is not the plan's first stop (a reporter with no room, or a
       courier whose first planned order was passed over), that stop moves to the front of the
       plan: the plan follows what the courier does next.
@@ -103,8 +105,8 @@ class ReferencePolicy:
         return (r["x"], r["y"], d["x"], d["y"], order["ready_at"], order["promised_by"], order["price"])
 
     def _pickup_limit(self, cid, promised_by):
-        """The latest time cid may leave for the pickup of an order it does not hold: not after
-        promised_by, and before the end of its shift (J9)."""
+        """The latest time cid may leave for the pickup of an order, held or not: not after
+        promised_by, and before the end of its shift (J9, K2)."""
         shift = self.engine.couriers[cid]["shift"]
         if shift is not None and shift["end"] - 1 < promised_by:
             return shift["end"] - 1
@@ -112,18 +114,16 @@ class ReferencePolicy:
 
     def _compiled(self, cid):
         """The plan as (x, y, kind, ready_at, promised_by, price, limit) per stop; limit is the
-        latest time to leave for a pickup (promised_by for a held order, _pickup_limit for one the
-        courier does not hold yet)."""
+        latest time to leave for a pickup, _pickup_limit for every pickup in the plan, held or not
+        (K2). A dropoff's limit is promised_by and is not used as a leave limit."""
         comp = self._comp.get(cid)
         if comp is None:
             info = self._info
-            orders = self.engine.orders
             comp = []
             for oid, action in self.plans[cid]:
                 rx, ry, dx, dy, ready, prom, price = info[oid]
                 if action == "pickup":
-                    lim = self._pickup_limit(cid, prom) if orders[oid]["status"] == "placed" else prom
-                    comp.append((rx, ry, PICKUP, ready, prom, price, lim))
+                    comp.append((rx, ry, PICKUP, ready, prom, price, self._pickup_limit(cid, prom)))
                 else:
                     comp.append((dx, dy, DROPOFF, ready, prom, price, prom))
             self._comp[cid] = comp
@@ -406,7 +406,7 @@ class ReferencePolicy:
             c = couriers[cid]
             room = c["capacity"] - len(c["order_ids"])
             take = []
-            if room > 0 and self._planned[cid] and engine.on_shift(cid, request_at):
+            if room > 0 and self._planned[cid] and engine.eligible(cid, request_at, at):
                 for oid, action in self.plans[cid]:
                     if action == "pickup" and orders[oid]["status"] == "placed":
                         if at < orders[oid]["ready_at"] - DISPATCH_LEAD:
@@ -418,8 +418,6 @@ class ReferencePolicy:
                 continue
             for oid in take:
                 out.append((cid, oid))
-            if take:
-                self._drop_comp(cid)    # its pickups' limits change once it holds them
             self._planned[cid] -= len(take)
             held = {}
             for oid in c["order_ids"]:
