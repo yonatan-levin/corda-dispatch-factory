@@ -1,6 +1,6 @@
-Harness: Codex
-Model: gpt-6.2-astra
-Effort: max
+Harness: Claude Code
+Model: claude-opus-5-5
+Effort: xhigh
 
 # Builder B
 
