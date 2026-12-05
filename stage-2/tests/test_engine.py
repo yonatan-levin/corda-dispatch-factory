@@ -20,7 +20,7 @@ if str(STAGE_DIR) not in sys.path:
 
 from app import policy as policy_module  # noqa: E402
 from app.engine import Engine  # noqa: E402
-from app.policy import IdleTakesOver, ReferencePolicy  # noqa: E402
+from app.policy import ReferencePolicy  # noqa: E402
 from app.rules import blocks, late_value, leg_share, split_price, travel_seconds  # noqa: E402
 
 
@@ -339,22 +339,7 @@ class UnprunedReferencePolicy(ReferencePolicy):
         return True
 
 
-class UnprunedIdleTakesOverPolicy(IdleTakesOver, UnprunedReferencePolicy):
-    """S2-E1 with the literal placement: the take-over step leaves plans the reference never
-    reaches, so the pruning is checked on those too."""
-
-    name = "unpruned-idle-takes-over"
-
-
-class UnprunedIdleTakesOverLatePolicy(IdleTakesOver, UnprunedReferencePolicy):
-    """S2-E3 with the literal placement."""
-
-    name = "unpruned-idle-takes-over-late"
-    gains_only = True
-
-
-UNPRUNED = {"reference": UnprunedReferencePolicy, "idle-takes-over": UnprunedIdleTakesOverPolicy,
-            "idle-takes-over-late": UnprunedIdleTakesOverLatePolicy}
+UNPRUNED = {"reference": UnprunedReferencePolicy}
 
 
 def check_invariants(engine):
@@ -1036,21 +1021,20 @@ def test_reference_plans_an_order_between_the_held_stops_of_a_full_courier():
 ])
 def test_pruned_placement_matches_unpruned_reading(monkeypatch, world_seed, n_rest, n_cour, lo, hi,
                                                    n_orders, span, reach, caps):
+    monkeypatch.setitem(policy_module.POLICIES, UnprunedReferencePolicy.name, UnprunedReferencePolicy)
     rng = random.Random(world_seed)
     seed = random_world(rng, n_rest, n_cour, lo, hi, caps=caps)
     orders = random_orders(rng, seed, n_orders, day=span, reach=reach)
-    for policy_name, unpruned in sorted(UNPRUNED.items()):
-        monkeypatch.setitem(policy_module.POLICIES, unpruned.name, unpruned)
-        logs = []
-        for name in (policy_name, unpruned.name):
-            sim = Sim(Engine(seed, policy=name), orders)
-            sim.run_until(span + 4 * 3600)
-            check_invariants(sim.engine)
-            logs.append(sim.log)
-        assert logs[0] == logs[1], policy_name
-        accepted = sum(1 for e in logs[0] if e[0] == "order" and e[-2] == 201)
-        print(f"\n[world {world_seed}, {policy_name}] accepted {accepted} of {n_orders}")
-        assert accepted > 0
+    logs = []
+    for name in ("reference", UnprunedReferencePolicy.name):
+        sim = Sim(Engine(seed, policy=name), orders)
+        sim.run_until(span + 4 * 3600)
+        check_invariants(sim.engine)
+        logs.append(sim.log)
+    assert logs[0] == logs[1]
+    accepted = sum(1 for e in logs[0] if e[0] == "order" and e[-2] == 201)
+    print(f"\n[world {world_seed}] accepted {accepted} of {n_orders}")
+    assert accepted > 0
 
 
 def test_every_registered_policy_has_an_unpruned_cross_check():
@@ -1059,179 +1043,13 @@ def test_every_registered_policy_has_an_unpruned_cross_check():
 
 def test_policy_env_var_selects_and_rejects(monkeypatch):
     seed = make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)})
-    assert policy_module.DEFAULT_POLICY == "idle-takes-over-late"     # S2-E3
     monkeypatch.delenv("DISPATCH_POLICY", raising=False)
-    assert Engine(seed).policy.name == "idle-takes-over-late"
-    monkeypatch.setenv("DISPATCH_POLICY", "")
-    assert Engine(seed).policy.name == "idle-takes-over-late"
-    monkeypatch.setenv("DISPATCH_POLICY", "reference")     # the starting policy stays selectable
     assert Engine(seed).policy.name == "reference"
-    monkeypatch.setenv("DISPATCH_POLICY", "idle-takes-over")     # experiment S2-E1
-    assert Engine(seed).policy.name == "idle-takes-over"
-    monkeypatch.setenv("DISPATCH_POLICY", "least-delay")     # stage-1 experiment, not carried (I9)
+    monkeypatch.setenv("DISPATCH_POLICY", "")
+    assert Engine(seed).policy.name == "reference"
+    monkeypatch.setenv("DISPATCH_POLICY", "idle-takes-over")     # not carried into stage 2 (I9)
     with pytest.raises(ValueError):
         Engine(seed)
-
-
-# --------------------------------------------------------------------------- S2-E1 idle-takes-over
-
-class LiteralIdleTakesOverPolicy(ReferencePolicy):
-    """S2-E1 read literally from checks/measure/ledger.md: for each courier that holds no order
-    and has an empty plan, every other plan is walked again from its start state (no
-    impossibility tests), every candidate is listed, and the best is taken."""
-
-    name = "literal-idle-takes-over"
-    gains_only = False
-
-    def __init__(self, engine):
-        super().__init__(engine)
-        self.takeovers = 0
-
-    def dispatch(self, at, reporter):
-        out, routes = super().dispatch(at, reporter)
-        engine = self.engine
-        taken = [oid for _, oid in out]
-        takers = [cid for cid in engine.courier_ids
-                  if not self.plans[cid] and not engine.couriers[cid]["order_ids"]]
-        for c in takers:
-            cloc = engine.couriers[c]["location"]
-            candidates = []
-            for k in engine.courier_ids:
-                if k == c or not self.plans[k]:
-                    continue
-                courier = engine.couriers[k]
-                loc = courier["location"]
-                stops = list(self.plans[k])
-                if courier["departed_at"] is None:
-                    t = at
-                else:
-                    oid, action = stops.pop(0)
-                    stop = stop_loc(engine, oid, action)
-                    t = courier["departed_at"] + travel_seconds(loc, stop)
-                    if action == "pickup":
-                        t = max(t, engine.orders[oid]["ready_at"])
-                    t = max(t, at)
-                    loc = stop
-                for oid, action in stops:
-                    stop = stop_loc(engine, oid, action)
-                    t += travel_seconds(loc, stop)
-                    loc = stop
-                    order = engine.orders[oid]
-                    if action == "pickup":
-                        t = max(t, order["ready_at"])
-                    elif order["status"] == "placed" and oid not in taken:
-                        rloc = engine.restaurants[order["restaurant_id"]]["location"]
-                        arr_c = (max(at + travel_seconds(cloc, rloc), order["ready_at"])
-                                 + travel_seconds(rloc, order["dropoff"]))
-                        if arr_c < t:
-                            gain = (late_value(order["price"], arr_c - order["promised_by"])
-                                    - late_value(order["price"], t - order["promised_by"]))
-                            if gain > 0 or not self.gains_only:
-                                candidates.append((-gain, arr_c - t, oid, k))
-            if not candidates:
-                continue
-            _, _, oid, k = min(candidates)
-            self.plans[k].remove((oid, "pickup"))
-            self.plans[k].remove((oid, "dropoff"))
-            self._planned[k] -= 1
-            self._drop_comp(k)
-            self.plans[c] = [(oid, "pickup"), (oid, "dropoff")]
-            self._owner[oid] = c
-            self._drop_comp(c)
-            out.append((c, oid))
-            routes[c] = [(oid, "pickup"), (oid, "dropoff")]
-            taken.append(oid)
-            self.takeovers += 1
-        return out, routes
-
-
-class LiteralIdleTakesOverLatePolicy(LiteralIdleTakesOverPolicy):
-    """S2-E3 read literally: S2-E1 with candidates of positive value gain only."""
-
-    name = "literal-idle-takes-over-late"
-    gains_only = True
-
-
-def test_an_idle_courier_takes_a_planned_order_in_the_same_response():
-    # c1 (capacity 1) holds A. B is on time on c1 (after A, dropoff at 900) and on c2 (701), so
-    # both rises equal the price; the reference plans B behind A on c1 (lowest courier_id) and
-    # leaves c2 idle. S2-E1: c2 holds nothing, has an empty plan and delivers B sooner, so it
-    # takes B in the response that accepts it.
-    seed = make_seed({"r1": ((0, 0), 600)}, {"c1": (0, 0), "c2": (10, 0)})
-    runs = {}
-    for name in ("reference", "idle-takes-over", "idle-takes-over-late"):
-        engine = Engine(seed, policy=name)
-        a = place(engine, "r1", xy(5, 0), 9000, 0)[1]
-        oa = a["order"]["order_id"]
-        assert a["dispatches"] == [{"courier_id": "c1", "order_id": oa}]
-        status, b = place(engine, "r1", xy(5, 0), 9000, 1)
-        assert status == 201 and b["order"]["promised_by"] == 1601
-        runs[name] = (engine, oa, b)
-    engine, oa, b = runs["reference"]
-    ob = b["order"]["order_id"]
-    assert b["dispatches"] == [] and b["routes"] == []
-    assert engine.policy.plans["c1"] == [(oa, "pickup"), (oa, "dropoff"), (ob, "pickup"), (ob, "dropoff")]
-    engine, oa, b = runs["idle-takes-over"]
-    assert b["dispatches"] == [{"courier_id": "c2", "order_id": ob}]
-    assert b["routes"] == [{"courier_id": "c2", "stops": [P(ob), D(ob)]}]
-    assert engine.policy.plans["c1"] == [(oa, "pickup"), (oa, "dropoff")]
-    assert engine.policy.plans["c2"] == [(ob, "pickup"), (ob, "dropoff")]
-    assert engine.get_courier("c2")["route"] == [P(ob), D(ob)]
-    check_invariants(engine)
-    again = Engine.from_state(json.loads(json.dumps(engine.to_state())), policy="idle-takes-over")
-    assert again.to_state() == engine.to_state()
-    # S2-E3: B is on time either way, so the value gain is 0 and the take-over is skipped; B
-    # stays behind A on c1, as with the reference.
-    engine, oa, b = runs["idle-takes-over-late"]
-    assert b["dispatches"] == [] and b["routes"] == []
-    assert engine.policy.plans["c1"] == [(oa, "pickup"), (oa, "dropoff"), (ob, "pickup"), (ob, "dropoff")]
-    assert engine.policy.plans["c2"] == []
-
-
-@pytest.mark.parametrize("world_seed, n_rest, n_cour, lo, hi, n_orders, span, reach, caps, busy", [
-    (31, 20, 10, 100, 300, 600, 3 * 3600, 25, (1, 4), False),
-    (32, 8, 6, 150, 250, 500, 2 * 3600, 15, (1, 3), True),     # overloaded: nobody is ever free
-    (33, 30, 20, 0, 399, 500, 4 * 3600, 40, (1, 1), False),    # capacity 1
-    (34, 5, 4, 200, 205, 300, 2 * 3600, 2, (2, 4), False),     # nearly one point
-])
-def test_idle_takes_over_matches_its_literal_reading(monkeypatch, world_seed, n_rest, n_cour, lo, hi,
-                                                     n_orders, span, reach, caps, busy):
-    monkeypatch.setitem(policy_module.POLICIES, LiteralIdleTakesOverPolicy.name, LiteralIdleTakesOverPolicy)
-    monkeypatch.setitem(policy_module.POLICIES, LiteralIdleTakesOverLatePolicy.name,
-                        LiteralIdleTakesOverLatePolicy)
-    rng = random.Random(world_seed)
-    seed = random_world(rng, n_rest, n_cour, lo, hi, caps=caps)
-    orders = random_orders(rng, seed, n_orders, day=span, reach=reach)
-    late = []
-    for name in ("idle-takes-over-late", LiteralIdleTakesOverLatePolicy.name):
-        sim = Sim(Engine(seed, policy=name), orders)
-        sim.run_until(span + 4 * 3600)
-        check_invariants(sim.engine)
-        check_responses(sim.log)
-        late.append(sim)
-    assert late[0].log == late[1].log
-    print(f"\n[world {world_seed}] S2-E3 take-overs {late[1].engine.policy.takeovers}, "
-          f"value {late[0].engine.summary()['value']}")
-    sims = []
-    for name in ("idle-takes-over", LiteralIdleTakesOverPolicy.name):
-        sim = Sim(Engine(seed, policy=name), orders)
-        sim.run_until(span + 4 * 3600)
-        check_invariants(sim.engine)
-        check_responses(sim.log)
-        sims.append(sim)
-    assert sims[0].log == sims[1].log
-    engine = sims[0].engine
-    summary = engine.summary()
-    net = engine.stats()["net_dispatches"]
-    takeovers = sims[1].engine.policy.takeovers
-    print(f"\n[world {world_seed}] accepted {summary['accepted']} of {n_orders}, "
-          f"take-overs {takeovers}, net {net}, value {summary['value']}")
-    # On the overloaded day no courier ever holds nothing with an empty plan, so the step
-    # never fires there; the day still checks that it changes nothing.
-    assert (takeovers == 0) if busy else (takeovers > 0)
-    assert summary["delivered"] == summary["accepted"]
-    if caps == (1, 1):
-        assert net == 0     # plans stay exact with capacity 1, as for the reference
 
 
 # --------------------------------------------------------------------------- lists, ledger, copies
@@ -1269,17 +1087,16 @@ def test_reads_return_copies():
 
 # --------------------------------------------------------------------------- state
 
-@pytest.mark.parametrize("policy_name", sorted(policy_module.POLICIES))
-def test_state_round_trip_mid_day_gives_identical_later_behaviour(policy_name):
+def test_state_round_trip_mid_day_gives_identical_later_behaviour():
     rng = random.Random(11)
     seed = random_world(rng, 40, 25, caps=(1, 4))
     orders = random_orders(rng, seed, 900, day=8 * 3600)
     end = 8 * 3600 + 7200
-    sim_a = Sim(Engine(seed, policy=policy_name), orders)
+    sim_a = Sim(Engine(seed, policy="reference"), orders)
     sim_a.run_until(4 * 3600 + 17)
     state = json.loads(json.dumps(sim_a.engine.to_state()))
     assert state["version"] == 2
-    sim_b = Sim(Engine.from_state(state, policy=policy_name), orders)
+    sim_b = Sim(Engine.from_state(state), orders)
     sim_b.set_state(sim_a.state())
     assert sim_b.engine.to_state() == sim_a.engine.to_state()
     mark = len(sim_a.log)
@@ -1476,21 +1293,19 @@ sys.path.insert(0, sys.argv[2])
 import test_engine as t
 rng = random.Random(5)
 seed = t.random_world(rng, 25, 15, caps=(1, 4))
-sim = t.Sim(t.Engine(seed, policy=sys.argv[3]), t.random_orders(rng, seed, 400, day=4 * 3600))
+sim = t.Sim(t.Engine(seed, policy="reference"), t.random_orders(rng, seed, 400, day=4 * 3600))
 sim.run_until(4 * 3600 + 7200)
 blob = json.dumps([sim.engine.to_state(), [e for e in sim.log]], sort_keys=True)
 print(hashlib.sha256(blob.encode()).hexdigest())
 """
 
 
-@pytest.mark.parametrize("policy_name", sorted(policy_module.POLICIES))
-def test_same_calls_give_same_state_across_processes_and_hash_seeds(policy_name):
+def test_same_calls_give_same_state_across_processes_and_hash_seeds():
     digests = []
     for hash_seed in ("1", "2", "random"):
         env = dict(os.environ, PYTHONHASHSEED=hash_seed)
         out = subprocess.run(
-            [sys.executable, "-c", DETERMINISM_SCRIPT, str(STAGE_DIR), str(Path(__file__).parent),
-             policy_name],
+            [sys.executable, "-c", DETERMINISM_SCRIPT, str(STAGE_DIR), str(Path(__file__).parent)],
             env=env, capture_output=True, text=True, check=True, timeout=300,
         )
         digests.append(out.stdout.strip())
