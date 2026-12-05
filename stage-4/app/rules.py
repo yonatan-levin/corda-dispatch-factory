@@ -115,3 +115,13 @@ def split_price(price, pay):
     courier = min(COURIER_BASE + pay, price - restaurant)
     platform = price - restaurant - courier
     return restaurant, courier, platform
+
+
+def split_price2(price, pay, two_restaurants):
+    """Stage 4 (L6): (restaurant, second_restaurant, courier, platform). The restaurants' 70% is
+    split in two for an order from two restaurants, the second getting the floor of half; an
+    order from one restaurant gets stage 2's split with second_restaurant 0."""
+    restaurants = price * 70 // 100
+    second = restaurants // 2 if two_restaurants else 0
+    courier = min(COURIER_BASE + pay, price - restaurants)
+    return restaurants - second, second, courier, price - restaurants - courier
