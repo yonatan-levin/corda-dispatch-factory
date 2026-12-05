@@ -1,4 +1,4 @@
-"""API tests for the Dispatch stage-2 service.
+"""API tests for the Dispatch stage-3 service.
 
 Two transports run the same tests:
   * in-process (default): app.server.App over a temporary data directory;
@@ -8,10 +8,11 @@ Two transports run the same tests:
     The restart test also needs DISPATCH_CONTAINER=<container name>; it sends
     SIGKILL with `docker kill` and `docker start`s the same container.
 
-The upgrade tests produce a real stage-1 export by running the frozen stage-1
-service (../stage-1/app, or DISPATCH_STAGE1_DIR) in a subprocess.
+The upgrade tests produce real stage-1 and stage-2 exports by running the frozen
+services (../stage-1/app and ../stage-2/app, or DISPATCH_STAGE1_DIR and
+DISPATCH_STAGE2_DIR) in a subprocess.
 
-Run: python -m pytest stage-2/tests/test_api.py
+Run: python -m pytest stage-3/tests/test_api.py
 """
 
 import heapq
@@ -304,7 +305,7 @@ def test_courier_reads_own_record(svc):
     assert status == 200
     assert body == {"courier_id": "c1", "status": "idle", "location": {"x": 3, "y": 40},
                     "order_id": None, "delivered_count": 0, "capacity": 1,
-                    "order_ids": [], "route": []}
+                    "order_ids": [], "route": [], "shift": None}
     assert svc.get("/couriers/c1") == (200, body)
 
 
@@ -429,6 +430,39 @@ def test_ledger_query_validation(svc, query):
     lambda s: s["couriers"][0].update(capacity=2.5),
     lambda s: s["couriers"][0].update(capacity=True),
     lambda s: s["couriers"][0].update(capacity=None),
+    # stage 3: traffic
+    lambda s: s.update(traffic=[]),
+    lambda s: s.update(traffic=None),
+    lambda s: s.update(traffic=True),
+    lambda s: s.update(traffic={"from": 0, "seconds_per_block": 20}),
+    lambda s: s.update(traffic=[{"from": 1, "seconds_per_block": 20}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 4}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 121}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 20.0}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": True}]),
+    lambda s: s.update(traffic=[{"from": False, "seconds_per_block": 20}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": "20"}]),
+    lambda s: s.update(traffic=[{"from": 0}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 20, "to": 9}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 20}, {"from": 0, "seconds_per_block": 30}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 20}, {"from": 900, "seconds_per_block": 30},
+                                {"from": 600, "seconds_per_block": 30}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 20}, {"from": -5, "seconds_per_block": 30}]),
+    lambda s: s.update(traffic=[{"from": 0, "seconds_per_block": 20}, 5]),
+    # stage 3: shifts
+    lambda s: s["couriers"][0].update(shift=None),
+    lambda s: s["couriers"][0].update(shift=True),
+    lambda s: s["couriers"][0].update(shift="0-100"),
+    lambda s: s["couriers"][0].update(shift={}),
+    lambda s: s["couriers"][0].update(shift={"start": 100}),
+    lambda s: s["couriers"][0].update(shift={"start": 100, "end": 100}),
+    lambda s: s["couriers"][0].update(shift={"start": 200, "end": 100}),
+    lambda s: s["couriers"][0].update(shift={"start": -1, "end": 100}),
+    lambda s: s["couriers"][0].update(shift={"start": True, "end": 100}),
+    lambda s: s["couriers"][0].update(shift={"start": 0, "end": 100.0}),
+    lambda s: s["couriers"][0].update(shift={"start": 0, "end": "100"}),
+    lambda s: s["couriers"][0].update(shift={"start": 0, "end": 100, "break": 50}),
+    lambda s: s["couriers"][0].update(shift=[0, 100]),
 ])
 def test_invalid_reset_changes_nothing(svc, mutate):
     status, body = svc.order()
@@ -590,8 +624,10 @@ def test_stale_time(svc):
     assert svc.tick(1000)[0] == 200  # equal at is not stale
     status, body = svc.order(at=999)
     assert (status, err(body)) == (409, "stale_time")
+    # stage 3 (J5, K3): a report below the highest accepted at is not stale by that alone;
+    # an unknown order skips the dispatched_at rule and is wrong_order
     status, body = svc.report("c1", "picked_up", "o-x", 999)
-    assert (status, err(body)) == (409, "stale_time")
+    assert (status, err(body)) == (409, "wrong_order")
     status, body = svc.report("c1", "picked_up", "o-x", 1000)
     assert (status, err(body)) == (409, "wrong_order")
     # refusals do not raise the highest accepted at
@@ -825,6 +861,7 @@ def order_as_of(o, t):
             v[f] = None
     if v["dispatched_at"] is None:
         v["courier_id"] = None
+    v["eta"] = None     # no estimate in a read of the past (stage 3)
     v["status"] = ("delivered" if v["delivered_at"] is not None else
                    "picked_up" if v["picked_up_at"] is not None else
                    "dispatched" if v["dispatched_at"] is not None else "placed")
@@ -868,6 +905,9 @@ def export_doc(svc):
     return raw
 
 
+UNKNOWN = object()  # an eta the model cannot know (a courier adopted on its way)
+
+
 class Fleet:
     """The spec's model of the couriers and orders. Each 200/201 response is
     applied to it (its dispatches, then its routes) and checked: dispatch room,
@@ -876,12 +916,18 @@ class Fleet:
 
     def __init__(self, seed):
         self.restaurant = {r["restaurant_id"]: r["location"] for r in seed["restaurants"]}
+        self.traffic = seed.get("traffic") or [{"from": 0, "seconds_per_block": 20}]
         self.cap, self.loc, self.held, self.route, self.count = {}, {}, {}, {}, {}
+        self.shift = {}     # courier_id -> {"start", "end"} or None (stage 3)
+        self.dep = {}       # courier_id -> (time, location) it set out for its first stop
+        self.last_report = {}
         for c in seed["couriers"]:
             cid = c["courier_id"]
             self.cap[cid] = c.get("capacity", 1)
             self.loc[cid] = dict(c["location"])
+            self.shift[cid] = c.get("shift")
             self.held[cid], self.route[cid], self.count[cid] = [], [], 0
+        self.max_at = 0     # the highest accepted at (T)
         self.orders = {}    # order_id -> the order's full view as it should be now
         self.waiting = {}   # undispatched order_id -> promised_by
         self.pay = {}       # order_id -> shared travel so far (agorot)
@@ -897,7 +943,11 @@ class Fleet:
             self.cap[cid], self.loc[cid] = c["capacity"], c["location"]
             self.held[cid], self.route[cid] = list(c["order_ids"]), list(c["route"])
             self.count[cid] = c["delivered_count"]
+            self.shift[cid] = c["shift"]
+        self.max_at = svc.get("/summary")[1]["at"]
         for o in all_pages(svc, "/orders", "orders"):
+            o = dict(o)
+            o.pop("eta")
             self.orders[o["order_id"]] = o
             self.pay[o["order_id"]] = 0
             if o["courier_id"] is None:
@@ -911,6 +961,47 @@ class Fleet:
     def stop_location(self, stop):
         o = self.orders[stop["order_id"]]
         return self.restaurant[o["restaurant_id"]] if stop["action"] == "pickup" else o["dropoff"]
+
+    def rate(self, t):
+        """Seconds per block at time t: the last traffic entry whose from is at most t."""
+        r = self.traffic[0]["seconds_per_block"]
+        for e in self.traffic:
+            if e["from"] <= t:
+                r = e["seconds_per_block"]
+        return r
+
+    def on_shift(self, cid, t):
+        s = self.shift[cid]
+        return s is None or s["start"] <= t < s["end"]
+
+    def etas(self):
+        """Stage 3, Delivery estimates: every courier makes the stops of its route in turn
+        from where and when it set out, each trip at the rate in force when it leaves, a stop
+        no earlier than the highest accepted at, a pickup no earlier than ready_at."""
+        out = {}
+        T = self.max_at
+        for cid, r in self.route.items():
+            if not r:
+                continue
+            if cid not in self.dep:     # adopted on its way: its departure is not visible
+                for s in r:
+                    out[s["order_id"]] = UNKNOWN
+                continue
+            t, here = self.dep[cid]
+            for s in r:
+                there = self.stop_location(s)
+                t = max(t + self.rate(t) * dist(here, there), T)
+                if s["action"] == "pickup":
+                    t = max(t, self.orders[s["order_id"]]["ready_at"])
+                else:
+                    out[s["order_id"]] = t
+                here = there
+        return out
+
+    def views(self):
+        """Every order as the service should show it now (with its eta)."""
+        etas = self.etas()
+        return {oid: dict(o, eta=etas.get(oid)) for oid, o in self.orders.items()}
 
     def check_route(self, cid, stops):
         assert type(stops) is list, stops
@@ -935,7 +1026,7 @@ class Fleet:
         return {"courier_id": cid, "status": "to_" + r[0]["action"] if r else "idle",
                 "location": self.loc[cid], "order_id": r[0]["order_id"] if r else None,
                 "delivered_count": self.count[cid], "capacity": self.cap[cid],
-                "order_ids": list(self.held[cid]), "route": list(r)}
+                "order_ids": list(self.held[cid]), "route": list(r), "shift": self.shift[cid]}
 
     def verify(self, svc):
         status, body = svc.get("/couriers")
@@ -943,9 +1034,12 @@ class Fleet:
         assert body == {"couriers": [self.record(cid) for cid in sorted(self.cap)]}
 
     def apply(self, at, body, reporter=None):
-        """A 200/201 response: its dispatches, then its routes."""
+        """A 200/201 response: its dispatches, then its routes. `at` is the request's at;
+        T, the highest accepted at after it, is the dispatch time (stage 3, Late reports)."""
+        self.max_at = T = max(self.max_at, at)
         # On its way: every courier with a route, except the reporter of this report.
         next_stop = {cid: r[0] for cid, r in self.route.items() if r and cid != reporter}
+        was_idle = {cid for cid, r in self.route.items() if not r}
         touched = set() if reporter is None else {reporter}
         named = set()
         for d in body["dispatches"]:
@@ -956,7 +1050,10 @@ class Fleet:
             o = self.orders[oid]
             assert o["courier_id"] is None, "order %s dispatched twice" % oid
             assert len(self.held[cid]) < self.cap[cid], "courier %s has no room for %s" % (cid, oid)
-            o.update(status="dispatched", courier_id=cid, dispatched_at=at)
+            # K1: on shift at the request's at and at the dispatch time T
+            assert self.on_shift(cid, at) and self.on_shift(cid, T), \
+                "courier %s is off shift at %d or %d" % (cid, at, T)
+            o.update(status="dispatched", courier_id=cid, dispatched_at=T)
             del self.waiting[oid]
             self.held[cid].append(oid)
             self.route[cid] = self.route[cid] + [{"order_id": oid, "action": "pickup"},
@@ -977,10 +1074,15 @@ class Fleet:
             touched.add(cid)
         for cid in touched:
             self.check_route(cid, self.route[cid])
-        overdue = [oid for oid, p in self.waiting.items() if p < at]
+            # It sets out now (T) from where it is: an idle courier given a route, or the
+            # reporter leaving the stop it reported.
+            if self.route[cid] and (cid in was_idle or cid == reporter):
+                self.dep[cid] = (T, dict(self.loc[cid]))
+        overdue = [oid for oid, p in self.waiting.items() if p < T]
         if overdue:
-            idle = [cid for cid, h in self.held.items() if not h]
-            assert not idle, "rule 4 at %d: %r idle, %r undispatched past promised_by" % (
+            idle = [cid for cid, h in self.held.items()
+                    if not h and self.on_shift(cid, at) and self.on_shift(cid, T)]
+            assert not idle, "rule 4 at %d: %r idle on shift, %r undispatched past promised_by" % (
                 at, idle[:3], overdue[:3])
 
     def place(self, at, body):
@@ -989,11 +1091,16 @@ class Fleet:
         oid = shown["order_id"]
         assert oid not in self.orders
         assert shown["placed_at"] == at and shown["picked_up_at"] is None
-        self.orders[oid] = dict(shown, status="placed", courier_id=None, dispatched_at=None)
+        o = dict(shown, status="placed", courier_id=None, dispatched_at=None)
+        del o["eta"]
+        self.orders[oid] = o
         self.waiting[oid] = shown["promised_by"]
         self.pay[oid] = 0
         self.apply(at, body)
-        assert shown == self.orders[oid], (shown, self.orders[oid])
+        want = self.views()[oid]
+        if want["eta"] is UNKNOWN:
+            want["eta"] = shown["eta"]
+        assert shown == want, (shown, want)
 
     def report(self, cid, stop, at, body):
         assert set(body) == {"courier", "dispatches", "routes"}, sorted(body)
@@ -1017,21 +1124,35 @@ class Fleet:
             self.count[cid] += 1
             self.ledger.append(oid)
             self.split[oid] = expected_split(o["price"], self.pay[oid])
+        self.last_report[cid] = at
         self.apply(at, body, reporter=cid)
         assert body["courier"] == self.record(cid)
+
+    def check_orders(self, got):
+        """GET /orders (every page) against the model, eta included."""
+        want = self.views()
+        got = {o["order_id"]: o for o in got}
+        for oid, w in want.items():
+            if w["eta"] is UNKNOWN and oid in got:
+                w["eta"] = got[oid]["eta"]
+        assert got == want
 
 
 class Sim:
     """Customers' orders, ops ticks and the courier apps of the stage-2 spec
     ("What the courier apps do"), played in time order against a service."""
 
-    def __init__(self, svc, fleet, tokens, plan=(), ticks=(), verify_every=1, on_response=None):
+    def __init__(self, svc, fleet, tokens, plan=(), ticks=(), verify_every=1, on_response=None,
+                 late=None):
         self.svc, self.fleet, self.tokens = svc, fleet, tokens
         self.heap, self.n = [], itertools.count()
         self.pending = {}   # courier_id -> the stop it is on its way to
         self.verify_every, self.on_response = verify_every, on_response
-        self.responses = self.refused = 0
+        self.responses = self.refused = self.late_reports = 0
         self.now = 0
+        # Late reports (stage 3): (rng, share of stops, longest delay). Such a stop is
+        # reported up to that many seconds after it was made, with the at it was made.
+        self.late = late
         for at, token, body in plan:
             self.push(at, 1, ("order", token, body))
         for at in ticks:
@@ -1041,13 +1162,19 @@ class Sim:
         heapq.heappush(self.heap, (at, prio, next(self.n), ev))
 
     def leave(self, cid, at):
-        """The courier leaves at `at` for the first stop of its route."""
+        """The courier leaves at `at` for the first stop of its route; the trip takes the
+        rate in force when it leaves."""
         stop = self.fleet.route[cid][0]
-        t = at + 20 * dist(self.fleet.loc[cid], self.fleet.stop_location(stop))
+        t = at + self.fleet.rate(at) * dist(self.fleet.loc[cid], self.fleet.stop_location(stop))
         if stop["action"] == "pickup":
             t = max(t, self.fleet.orders[stop["order_id"]]["ready_at"])
         self.pending[cid] = stop
-        self.push(t, 0, ("report", cid, stop))
+        send = t
+        if self.late is not None:
+            rng, share, longest = self.late
+            if rng.random() < share:
+                send = t + rng.randint(1, longest)
+        self.push(send, 0, ("report", cid, stop, t))
 
     def run(self, until=None):
         while self.heap and (until is None or self.heap[0][0] <= until):
@@ -1066,17 +1193,19 @@ class Sim:
                 assert set(body) == {"dispatches", "routes"}, sorted(body)
                 self.fleet.apply(at, body)
             else:
-                cid, stop = ev[1], ev[2]
+                cid, stop, made = ev[1], ev[2], ev[3]
+                if made < self.fleet.max_at:
+                    self.late_reports += 1
                 event = "picked_up" if stop["action"] == "pickup" else "delivered"
                 status, body = self.svc.post("/couriers/%s/reports" % cid,
                                              {"event": event, "order_id": stop["order_id"],
-                                              "at": at}, self.tokens[cid])
-                assert status == 200, (cid, stop, at, body)
+                                              "at": made}, self.tokens[cid])
+                assert status == 200, (cid, stop, made, body)
                 del self.pending[cid]
-                self.fleet.report(cid, stop, at, body)
+                self.fleet.report(cid, stop, made, body)
             for cid, r in self.fleet.route.items():
                 if r and cid not in self.pending:
-                    self.leave(cid, at)
+                    self.leave(cid, self.fleet.max_at)
             self.responses += 1
             if self.verify_every and self.responses % self.verify_every == 0:
                 self.fleet.verify(self.svc)
@@ -1084,8 +1213,27 @@ class Sim:
                 self.on_response(at)
 
 
-def make_day(seed_no, restaurants, couriers, customers, orders, span, area=100, caps=(1, 4)):
-    """A synthetic day: (seed, plan of (at, customer token, order body), courier tokens)."""
+def make_day(seed_no, restaurants, couriers, customers, orders, span, area=100, caps=(1, 4),
+             stage3=False):
+    """A synthetic day: (seed, plan of (at, customer token, order body), courier tokens).
+    stage3: traffic over the day, shifts for half the couriers, a fifth of the orders
+    scheduled."""
+    if stage3:
+        seed, plan, tokens = make_day(seed_no, restaurants, couriers, customers, orders, span,
+                                      area, caps)
+        rng = random.Random(seed_no + 1)
+        seed["traffic"] = [{"from": 0, "seconds_per_block": 20},
+                           {"from": span // 4, "seconds_per_block": 34},
+                           {"from": span // 2, "seconds_per_block": 12},
+                           {"from": 3 * span // 4, "seconds_per_block": 25}]
+        for c in seed["couriers"][::2]:
+            start = rng.randrange(0, span // 2)
+            c["shift"] = {"start": start, "end": start + rng.randrange(span // 3, span)}
+        prep = {r["restaurant_id"]: r["prep_seconds"] for r in seed["restaurants"]}
+        for at, _, body in plan:
+            if rng.random() < 0.2:
+                body["scheduled_for"] = at + prep[body["restaurant_id"]] + rng.randrange(0, 3601)
+        return seed, plan, tokens
     rng = random.Random(seed_no)
 
     def loc():
@@ -1116,7 +1264,9 @@ def make_day(seed_no, restaurants, couriers, customers, orders, span, area=100, 
 def check_day(svc, fleet, samples=20):
     """Orders, ledger, summary and reading the past, against the model."""
     orders = all_pages(svc, "/orders", "orders")
-    assert {o["order_id"]: o for o in orders} == fleet.orders
+    fleet.check_orders(orders)
+    for o in orders[::max(1, len(orders) // samples)]:   # a single order reads the same
+        assert svc.get("/orders/" + q(o["order_id"])) == (200, o)
     ledger = all_pages(svc, "/ledger", "entries")
     assert [e["order_id"] for e in ledger] == fleet.ledger
     by_id = {}
@@ -1165,7 +1315,7 @@ def test_couriers_list_is_ops_only_in_courier_id_order(svc):
         s = seeded[c["courier_id"]]
         assert c == {"courier_id": s["courier_id"], "status": "idle", "location": s["location"],
                      "order_id": None, "delivered_count": 0, "capacity": s.get("capacity", 1),
-                     "order_ids": [], "route": []}
+                     "order_ids": [], "route": [], "shift": s.get("shift")}
         assert svc.get("/couriers/" + s["courier_id"]) == (200, c)
         assert svc.get("/couriers/" + s["courier_id"], token=s["token"]) == (200, c)
     for tok in (U1, CTOK["k1"]):
@@ -1354,11 +1504,169 @@ def test_as_of_check_order(svc):
     assert err(svc.get("/orders/%s?as_of=x" % oid, token=U2)[1]) == "not_found"
     # valid: 0 and the highest accepted at
     assert err(svc.get("/orders/%s?as_of=0" % oid)[1]) == "not_found"   # placed later
-    assert svc.get("/orders/%s?as_of=100" % oid) == svc.get("/orders/" + oid)
+    status, past = svc.get("/orders/%s?as_of=100" % oid)
+    status_now, now = svc.get("/orders/" + oid)
+    assert (status, past) == (status_now, dict(now, eta=None))     # eta is null in as_of
     assert svc.get("/summary?as_of=100") == svc.get("/summary")
 
 
+# ---------------------------------------------------------------- stage 3 ----
+
+SEED_T = {
+    "restaurants": [{"restaurant_id": "r1", "location": {"x": 0, "y": 0}, "prep_seconds": 600}],
+    "couriers": [{"courier_id": "c1", "location": {"x": 10, "y": 0}, "token": "tok-c1"}],
+    "customers": [{"customer_id": "u1", "token": "tok-u1"}, {"customer_id": "u2", "token": "tok-u2"}],
+    "ops_token": "tok-ops",
+    "traffic": [{"from": 0, "seconds_per_block": 20}, {"from": 1000, "seconds_per_block": 40}],
+}
+BODY_T = {"restaurant_id": "r1", "dropoff": {"x": 0, "y": 30}, "price": 9000}
+
+
+def test_traffic_eta_and_late_reports(svc):
+    svc.reset(SEED_T)
+    status, body = svc.post("/orders", dict(BODY_T, at=100), U1)
+    assert status == 201, body
+    o = body["order"]
+    oid = o["order_id"]
+    # ready 700; promise at the rate in force at ready_at: 700 + 20 * 30 + 900
+    assert (o["ready_at"], o["promised_by"], o["scheduled_for"]) == (700, 2200, None)
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": oid}]
+    # c1 leaves (10,0) at 100: r1 at 300, waits for 700, leaves at the rate of 700 (20)
+    assert (o["status"], o["eta"]) == ("dispatched", 1300)
+    assert svc.get("/orders/" + oid)[1]["eta"] == 1300
+    assert svc.tick(1200)[0] == 200
+    # the pickup is not reported: made no earlier than 1200, then 30 blocks at 40 s
+    assert svc.get("/orders/" + oid)[1]["eta"] == 2400
+    for t in (100, 700, 1200):
+        assert svc.get("/orders/%s?as_of=%d" % (oid, t))[1]["eta"] is None
+    # late pickup report (at 700 < 1200): takes effect at 700, c1 leaves r1 at 1200
+    status, body = svc.report("c1", "picked_up", oid, 700)
+    assert status == 200, body
+    assert body["courier"]["location"] == {"x": 0, "y": 0}
+    assert body["courier"]["route"] == [{"order_id": oid, "action": "dropoff"}]
+    got = svc.get("/orders/" + oid)[1]
+    assert (got["status"], got["picked_up_at"], got["eta"]) == ("picked_up", 700, 2400)
+    assert svc.get("/summary")[1]["at"] == 1200                # max_at unchanged
+    assert err(svc.report("c1", "delivered", oid, 699)[1]) == "stale_time"   # before its last report
+    assert svc.tick(2000)[0] == 200
+    assert svc.get("/orders/" + oid)[1]["eta"] == max(1200 + 40 * 30, 2000)
+    # late delivery report at 1500: value from delivered_at (on time), eta gone
+    status, body = svc.report("c1", "delivered", oid, 1500)
+    assert status == 200, body
+    got = svc.get("/orders/" + oid)[1]
+    assert (got["status"], got["delivered_at"], got["eta"]) == ("delivered", 1500, None)
+    summary = svc.get("/summary")[1]
+    assert (summary["at"], summary["delivered"], summary["value"]) == (2000, 1, 9000)
+    assert svc.get("/summary?as_of=1499")[1]["delivered"] == 0
+    assert svc.get("/summary?as_of=1500")[1]["value"] == 9000
+    assert [e["order_id"] for e in svc.get("/ledger")[1]["entries"]] == [oid]
+
+
+def test_late_report_refusals(svc):
+    far = {"courier_id": "c9", "location": {"x": 399, "y": 399}, "token": "tok-c9"}
+    svc.reset(dict(SEED_T, couriers=SEED_T["couriers"] + [far]))
+    oid = svc.post("/orders", dict(BODY_T, at=100), U1)[1]["order"]["order_id"]
+    assert svc.get("/orders/" + oid)[1]["courier_id"] == "c1"
+    assert svc.tick(900)[0] == 200
+    # K3: picked_up earlier than the order's dispatched_at (100) is stale_time, also from a
+    # courier that does not hold it; an unknown order skips that rule (wrong_order)
+    assert err(svc.report("c1", "picked_up", oid, 99)[1]) == "stale_time"
+    assert err(svc.report("c9", "picked_up", oid, 99, token="tok-c9")[1]) == "stale_time"
+    assert err(svc.report("c9", "picked_up", oid, 800, token="tok-c9")[1]) == "wrong_order"
+    assert err(svc.report("c9", "picked_up", "nope", 0, token="tok-c9")[1]) == "wrong_order"
+    # a late picked_up before ready_at (700) is not_ready
+    assert err(svc.report("c1", "picked_up", oid, 650)[1]) == "not_ready"
+    assert svc.report("c1", "picked_up", oid, 700)[0] == 200
+    # G4: ticks and orders below the highest accepted at stay stale_time
+    assert err(svc.tick(899)[1]) == "stale_time"
+    assert err(svc.post("/orders", dict(BODY_T, at=899), U1)[1]) == "stale_time"
+
+
+@pytest.mark.parametrize("value", [True, False, None, 700.0, "700", [700], {"at": 700}, 699, 0])
+def test_scheduled_for_validation(svc, value):
+    svc.reset(SEED_T)
+    status, out = svc.post("/orders", dict(BODY_T, at=100, scheduled_for=value), U1)
+    assert (status, err(out)) == (422, "validation_failed")
+    assert svc.get("/summary")[1]["accepted"] == 0
+
+
+def test_scheduled_orders(svc):
+    svc.reset(SEED_T)
+    # exactly at + prep_seconds is allowed: ready_at = scheduled_for
+    status, body = svc.post("/orders", dict(BODY_T, at=100, scheduled_for=700), U1)
+    assert status == 201, body
+    assert (body["order"]["scheduled_for"], body["order"]["ready_at"]) == (700, 700)
+    svc.reset(SEED_T)
+    status, body = svc.post("/orders", dict(BODY_T, at=200, scheduled_for=5000), U1)
+    assert status == 201, body
+    o = body["order"]
+    # promised from ready_at at the rate in force then (40): 5000 + 40 * 30 + 900
+    assert (o["ready_at"], o["promised_by"], o["scheduled_for"]) == (5000, 7100, 5000)
+    # not dispatched earlier than 1800 s before ready_at
+    assert body["dispatches"] == [] and (o["status"], o["eta"]) == ("placed", None)
+    assert svc.tick(3199)[1]["dispatches"] == []
+    body = svc.tick(3200)[1]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": o["order_id"]}]
+    # leaves at 3200 at 40 s per block: r1 at 3600, waits for 5000, dropoff 5000 + 1200
+    assert svc.get("/orders/" + o["order_id"])[1]["eta"] == 6200
+    # check order: the body (scheduled_for) before the repeated key and before stale_time
+    key = new_key()     # its first response is stored, whatever it is (c1 may have no room)
+    assert svc.post("/orders", dict(BODY_T, at=3300, scheduled_for=4000), U1, key=key)[0] in (201, 409)
+    status, out = svc.post("/orders", dict(BODY_T, at=3300, scheduled_for=3899), U1, key=key)
+    assert (status, err(out)) == (422, "validation_failed")
+    status, out = svc.post("/orders", dict(BODY_T, at=100, scheduled_for=699), U1)
+    assert (status, err(out)) == (422, "validation_failed")
+    status, out = svc.post("/orders", dict(BODY_T, at=100, scheduled_for=700), U1)
+    assert (status, err(out)) == (409, "stale_time")
+
+
+SEED_S = {
+    "restaurants": [{"restaurant_id": "r1", "location": {"x": 0, "y": 0}, "prep_seconds": 600}],
+    "couriers": [{"courier_id": "c1", "location": {"x": 10, "y": 0}, "token": "tok-c1",
+                  "shift": {"start": 3000, "end": 6000}},
+                 {"courier_id": "c2", "location": {"x": 300, "y": 300}, "token": "tok-c2",
+                  "capacity": 2}],
+    "customers": [{"customer_id": "u1", "token": "tok-u1"}],
+    "ops_token": "tok-ops",
+}
+
+
+def test_shifts(svc):
+    svc.reset(SEED_S)
+    status, body = svc.get("/couriers")
+    assert [(c["courier_id"], c["shift"]) for c in body["couriers"]] == [
+        ("c1", {"start": 3000, "end": 6000}), ("c2", None)]
+    assert svc.get("/couriers/c1")[1]["shift"] == {"start": 3000, "end": 6000}
+    assert svc.get("/couriers/c2", token=CTOK["c2"])[1]["shift"] is None
+    # c1 is off shift at 2500: not dispatched; on shift at 3000
+    status, body = svc.post("/orders", dict(BODY_T, at=2500), U1)
+    assert status == 201, body
+    o = body["order"]
+    assert all(d["courier_id"] != "c1" for d in body["dispatches"])
+    if not body["dispatches"]:
+        assert (o["status"], o["eta"]) == ("placed", None)
+        body = svc.tick(3000)[1]
+        assert body["dispatches"] == [{"courier_id": "c1", "order_id": o["order_id"]}]
+        # leaves (10,0) at 3000: r1 at 3200 (ready 3100), dropoff 3200 + 600
+        assert svc.get("/orders/" + o["order_id"])[1]["eta"] == 3800
+    status, body = svc.report("c1", "picked_up", o["order_id"], 3200)
+    assert status == 200 and body["courier"]["shift"] == {"start": 3000, "end": 6000}
+
+
 # ------------------------------------------------------------- whole days ----
+
+def test_stage3_day_keeps_every_rule(svc):
+    seed, plan, tokens = make_day(29, restaurants=8, couriers=8, customers=5, orders=140,
+                                  span=3 * 3600, area=60, stage3=True)
+    svc.reset(seed)
+    fleet = Fleet(seed)
+    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 5 * 3600, 60),
+              late=(random.Random(3), 0.25, 900))
+    sim.run()
+    assert sim.late_reports > 0     # scenario: late reports were made
+    assert any(o["scheduled_for"] is not None for o in fleet.orders.values())
+    check_day(svc, fleet)
+
 
 def test_stage2_day_keeps_every_rule(svc):
     seed, plan, tokens = make_day(7, restaurants=8, couriers=6, customers=5, orders=120,
@@ -1371,17 +1679,22 @@ def test_stage2_day_keeps_every_rule(svc):
     check_day(svc, fleet)
 
 
-def test_stage2_restart_mid_day(svc, monkeypatch):
+def late_reports(stage3):
+    return (random.Random(5), 0.25, 900) if stage3 else None
+
+
+@pytest.mark.parametrize("stage3", [False, True])
+def test_restart_mid_day(svc, monkeypatch, stage3):
     if svc.t.name == "http" and not CONTAINER:
         pytest.skip("DISPATCH_CONTAINER not set")
     if svc.t.name == "inproc":
         import app.server as server
         monkeypatch.setattr(server, "SNAPSHOT_EVERY", 25)   # snapshot, then journal replay
     seed, plan, tokens = make_day(11, restaurants=6, couriers=5, customers=4, orders=90,
-                                  span=2 * 3600, area=50)
+                                  span=2 * 3600, area=50, stage3=stage3)
     svc.reset(seed)
     fleet = Fleet(seed)
-    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60))
+    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60), late=late_reports(stage3))
     sim.run(until=3600)
     before, exported = full_view(svc), export_doc(svc)
     svc.t.restart()
@@ -1391,25 +1704,27 @@ def test_stage2_restart_mid_day(svc, monkeypatch):
     assert export_doc(svc) == exported
     sim.run()                     # the routes and the plans survived: the day goes on
     check_day(svc, fleet)
-    assert full_view(svc) == uninterrupted(seed, plan, tokens, range(60, 3 * 3600, 60))
+    assert full_view(svc) == uninterrupted(seed, plan, tokens, range(60, 3 * 3600, 60), stage3)
 
 
-def uninterrupted(seed, plan, tokens, ticks):
+def uninterrupted(seed, plan, tokens, ticks, stage3=False):
     """The same day on a separate in-process service, without restart or transfer."""
     twin = Svc(InProc(None))
     twin.reset(seed)
-    Sim(twin, Fleet(seed), tokens, plan, ticks=ticks, verify_every=0).run()
+    Sim(twin, Fleet(seed), tokens, plan, ticks=ticks, verify_every=0,
+        late=late_reports(stage3)).run()
     return full_view(twin)
 
 
-def test_stage2_export_and_import_mid_day(svc):
+@pytest.mark.parametrize("stage3", [False, True])
+def test_export_and_import_mid_day(svc, stage3):
     """G8: departure state, pay so far, plans and routes survive an export and
     an import in the middle of legs; the day ends as it does without them."""
     seed, plan, tokens = make_day(17, restaurants=6, couriers=5, customers=4, orders=90,
-                                  span=2 * 3600, area=50)
+                                  span=2 * 3600, area=50, stage3=stage3)
     svc.reset(seed)
     fleet = Fleet(seed)
-    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60))
+    sim = Sim(svc, fleet, tokens, plan, ticks=range(60, 3 * 3600, 60), late=late_reports(stage3))
     t = 1800
     while True:   # stop where an order on board has already earned pay on a shared leg
         sim.run(until=t)
@@ -1426,7 +1741,7 @@ def test_stage2_export_and_import_mid_day(svc):
     assert full_view(svc) == before and export_doc(svc) == raw
     sim.run()
     check_day(svc, fleet)
-    assert full_view(svc) == uninterrupted(seed, plan, tokens, range(60, 3 * 3600, 60))
+    assert full_view(svc) == uninterrupted(seed, plan, tokens, range(60, 3 * 3600, 60), stage3)
 
 
 # ------------------------------------------------------ stage-1 upgrade ----
@@ -1548,7 +1863,7 @@ def stage1_day(seed, plan, ticks, cut):
     if not os.path.isfile(os.path.join(STAGE1_DIR, "app", "server.py")):
         pytest.skip("frozen stage-1 service not found at %s" % STAGE1_DIR)
     env = {k: v for k, v in os.environ.items() if k != "DISPATCH_POLICY"}
-    proc = subprocess.run([sys.executable, "-I", "-c", STAGE1_SCRIPT],
+    proc = subprocess.run([sys.executable, "-I", "-B", "-c", STAGE1_SCRIPT],
                           input=json.dumps({"stage1_dir": STAGE1_DIR, "seed": seed,
                                             "plan": plan, "ticks": list(ticks),
                                             "cut": cut}).encode(),
@@ -1562,6 +1877,139 @@ def stage1_seed_and_plan(seed_no, **kw):
     for c in seed["couriers"]:
         c.pop("capacity", None)     # a stage-1 reset has no capacity
     return seed, plan, tokens
+
+
+def assert_same_day(svc, old):
+    """The imported day reads as the earlier stage left it; stage 3 adds scheduled_for (null
+    for every imported order), eta (worked out now) and the couriers' shift (null)."""
+    orders = all_pages(svc, "/orders", "orders")
+    assert [o["order_id"] for o in orders] == [o["order_id"] for o in old["orders"]]
+    for o, was in zip(orders, old["orders"]):
+        assert set(o) == set(was) | {"scheduled_for", "eta"}, sorted(o)
+        assert {k: o[k] for k in was} == was and o["scheduled_for"] is None
+        assert (o["eta"] is None) == (o["status"] not in ("dispatched", "picked_up")), o
+    assert all_pages(svc, "/ledger", "entries") == old["ledger"]
+    assert svc.get("/summary")[1] == old["summary"]
+    for c in svc.get("/couriers")[1]["couriers"]:
+        assert c["shift"] is None
+
+
+def run_frozen(script, stage_dir, args):
+    """Run a script against a FROZEN earlier stage in a subprocess (every stage's package is
+    named `app`) and return its JSON output."""
+    if not os.path.isfile(os.path.join(stage_dir, "app", "server.py")):
+        pytest.skip("frozen service not found at %s" % stage_dir)
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPATCH_POLICY", "DISPATCH_URL",
+                                                            "DISPATCH_CONTAINER")}
+    # -B: nothing is written into the frozen stage's directories
+    proc = subprocess.run([sys.executable, "-I", "-B", "-c", script],
+                          input=json.dumps(dict(args, stage_dir=stage_dir)).encode(),
+                          capture_output=True, env=env, timeout=600)
+    assert proc.returncode == 0, proc.stderr.decode()[-4000:]
+    return json.loads(proc.stdout)
+
+
+# The frozen stage-2 service plays a day with its own test model (stage-2/tests/test_api.py:
+# Fleet, Sim, make_day), every keyed call recorded, cut while couriers are on their way.
+STAGE2_SCRIPT = r'''
+import json, sys
+args = json.loads(sys.stdin.read())
+sys.path.insert(0, args["stage_dir"] + "/tests")
+import test_api as T
+
+calls = []
+raw = T.Svc.raw
+
+
+def recording(self, method, path, data=b"", token=None, key=None, headers=None):
+    status, out = raw(self, method, path, data, token=token, key=key, headers=headers)
+    if key is not None:
+        calls.append({"path": path, "token": token, "key": key, "body": json.loads(data),
+                      "status": status, "response": out.decode("utf-8")})
+    return status, out
+
+
+T.Svc.raw = recording
+seed, plan, tokens = T.make_day(*args["day"], **args["day_kw"])
+svc = T.Svc(T.InProc(None))
+svc.reset(seed)
+fleet = T.Fleet(seed)
+sim = T.Sim(svc, fleet, tokens, plan, ticks=range(60, args["end"], 60))
+sim.run(until=args["cut"])
+# stored refusals are completed responses too
+svc.post("/ticks", {"at": 0}, T.OPS, key="s2-stale")
+first = sorted(tokens)[0]
+svc.post("/couriers/%s/reports" % first, {"event": "picked_up", "order_id": "nope", "at": sim.now},
+         tokens[first], key="s2-wrong")
+pending = sorted([at, ev[1], ev[2]] for at, _, _, ev in sim.heap if ev[0] == "report")
+rest = sorted([at, ev[0], ev[1:]] for at, _, _, ev in sim.heap if ev[0] != "report")
+sys.stdout.write(json.dumps({
+    "seed": seed, "plan": plan, "tokens": tokens, "export": T.export_doc(svc).decode("ascii"),
+    "calls": calls, "now": sim.now, "pending": pending, "max_held": fleet.max_held,
+    "pay": fleet.pay,
+    "couriers": svc.get("/couriers")[1]["couriers"],
+    "orders": T.all_pages(svc, "/orders", "orders"), "ledger": T.all_pages(svc, "/ledger", "entries"),
+    "summary": svc.get("/summary")[1]}))
+'''
+
+STAGE2_DIR = os.environ.get("DISPATCH_STAGE2_DIR") or os.path.join(
+    os.path.dirname(STAGE_DIR), "stage-2")
+
+
+def repeat_calls(svc, calls):
+    """Every response completed before the export is repeated exactly."""
+    for c in calls:
+        status, got = svc.raw("POST", c["path"], json.dumps(c["body"]).encode(),
+                              token=c["token"], key=c["key"])
+        assert (status, got.decode("utf-8")) == (c["status"], c["response"]), c["key"]
+
+
+def test_upgrade_from_a_stage2_export(svc):
+    s2 = run_frozen(STAGE2_SCRIPT, STAGE2_DIR, {
+        "day": [23, 6, 5, 4, 90], "day_kw": {"span": 2 * 3600, "area": 50},
+        "end": 3 * 3600, "cut": 3000})
+    assert s2["max_held"] >= 2 and s2["pending"]        # scenario: shared routes, on the way
+    raw = s2["export"].encode("ascii")
+    assert json.loads(raw)["format"] == "dispatch-state-export/stage-2/v1"
+    status, out = svc.raw("POST", "/_test/import", raw)
+    assert status == 204, out
+    repeat_calls(svc, s2["calls"])
+    order_calls = [c for c in s2["calls"] if c["path"] == "/orders" and c["status"] == 201]
+    c = order_calls[0]
+    status, out = svc.post(c["path"], dict(c["body"], price=c["body"]["price"] + 1), c["token"],
+                           key=c["key"])
+    assert (status, err(out)) == (409, "idempotency_key_reuse")
+    assert_same_day(svc, s2)
+    for c in svc.get("/couriers")[1]["couriers"]:
+        old = next(x for x in s2["couriers"] if x["courier_id"] == c["courier_id"])
+        assert c == dict(old, shift=None)
+    # the day continues in stage 3, the couriers on their way reporting as stage 2 sent them
+    seed = s2["seed"]
+    fleet = Fleet(seed)
+    fleet.adopt(svc)
+    # travel pay the orders aboard earned on stage-2 legs, as stage 2's own model counted it
+    fleet.pay.update({oid: s2["pay"][oid] for oid in fleet.pay if oid in s2["pay"]})
+    sim = Sim(svc, fleet, s2["tokens"], [tuple(p) for p in s2["plan"] if p[0] > s2["now"]],
+              ticks=range((s2["now"] // 60 + 1) * 60, 3 * 3600, 60))
+    for t, cid, stop in s2["pending"]:
+        assert fleet.route[cid][0] == stop
+        sim.pending[cid] = stop
+        sim.push(t, 0, ("report", cid, stop, t))
+    sim.run()
+    check_day(svc, fleet)
+    repeat_calls(svc, s2["calls"])
+    raw3 = export_doc(svc)
+    assert json.loads(raw3)["format"] == "dispatch-state-export/stage-3/v1"
+    before = full_view(svc)
+    svc.reset(SEED2)
+    status, out = svc.raw("POST", "/_test/import", raw3)
+    assert status == 204, out
+    assert full_view(svc) == before
+    repeat_calls(svc, s2["calls"])
+    if svc.t.name == "inproc" or CONTAINER:
+        svc.t.restart()
+        assert full_view(svc) == before
+        repeat_calls(svc, s2["calls"])
 
 
 def test_upgrade_from_a_stage1_export(svc):
@@ -1601,10 +2049,8 @@ def test_upgrade_from_a_stage1_export(svc):
             status, out = svc.post(c["path"], {"at": c["body"]["at"] + 1}, c["token"], key=c["key"])
             assert (status, err(out)) == (409, "idempotency_key_reuse"), c["key"]
             break
-    # the day as stage 1 left it
-    assert all_pages(svc, "/orders", "orders") == s1["orders"]
-    assert all_pages(svc, "/ledger", "entries") == s1["ledger"]
-    assert svc.get("/summary")[1] == s1["summary"]
+    # the day as stage 1 left it: no order scheduled, no courier with a shift
+    assert_same_day(svc, s1)
     kinds = set()
     for c in svc.get("/couriers")[1]["couriers"]:
         old = s1["couriers"][c["courier_id"]]
@@ -1630,11 +2076,11 @@ def test_upgrade_from_a_stage1_export(svc):
         stop = {"order_id": oid, "action": "pickup" if event == "picked_up" else "dropoff"}
         assert fleet.route[cid][0] == stop
         sim.pending[cid] = stop
-        sim.push(t, 0, ("report", cid, stop))
+        sim.push(t, 0, ("report", cid, stop, t))
     sim.run()
     check_day(svc, fleet)
     repeats()
-    # stage 2's own export, after the upgrade
+    # stage 3's own export, after the upgrade
     raw2 = export_doc(svc)
     assert json.loads(raw2)["format"] != json.loads(raw)["format"]
     before = full_view(svc)
@@ -1662,8 +2108,9 @@ def test_upgrade_rejects_altered_stage1_documents(svc):
     tampered["payload"]["seed"]["ops_token"] = "stolen"
     relabelled = dict(doc, format=stage2_format)          # stage-1 MAC under the stage-2 marker
     own = json.loads(export_doc(svc))
-    own_as_stage1 = dict(own, format=doc["format"])       # stage-2 MAC under the stage-1 marker
-    for bad in (tampered, relabelled, own_as_stage1, dict(doc, mac="0" * 64)):
+    own_as_stage1 = dict(own, format=doc["format"])       # stage-3 MAC under the stage-1 marker
+    own_as_stage2 = dict(own, format="dispatch-state-export/stage-2/v1")
+    for bad in (tampered, relabelled, own_as_stage1, own_as_stage2, dict(doc, mac="0" * 64)):
         status, out = svc.req("POST", "/_test/import", bad)
         assert (status, err(out)) == (422, "validation_failed")
         assert full_view(svc) == before

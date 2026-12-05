@@ -48,8 +48,10 @@ def service():
 @pytest.fixture(scope="module")
 def day(service):
     svc = T.Svc(T.Http(service))
+    # stage 3: traffic, shifts for some couriers (the shift cell with and without one),
+    # scheduled orders
     seed, plan, _ = T.make_day(21, restaurants=6, couriers=7, customers=5, orders=150,
-                               span=2 * 3600, area=50)
+                               span=2 * 3600, area=50, stage3=True)
     # courier ids whose string order differs from their numeric order
     for i, c in enumerate(seed["couriers"]):
         c["courier_id"] = "c%d" % (5 * i + 1)
@@ -62,6 +64,8 @@ def day(service):
     assert svc.get("/orders")[1]["has_more"], "scenario: more than 50 orders"
     assert any(len(c["order_ids"]) > 1 for c in svc.get("/couriers")[1]["couriers"]) \
         or fleet.max_held > 1, "scenario: a courier carried several orders"
+    shifts = [c["shift"] for c in svc.get("/couriers")[1]["couriers"]]
+    assert None in shifts and any(shifts), "scenario: couriers with and without a shift"
     return svc, sim, seed
 
 
@@ -138,6 +142,10 @@ def check_day(page, svc, status=""):
         assert tid(page, "courier-%s-status" % cid).inner_text() == c["status"]
         assert tid(page, "courier-%s-load" % cid).inner_text() == \
             "%d/%d" % (len(c["order_ids"]), c["capacity"])
+        # stage 3: "start-end", empty for a courier without a shift
+        shift = "%d-%d" % (c["shift"]["start"], c["shift"]["end"]) if c["shift"] else ""
+        el = tid(page, "courier-%s-shift" % cid)
+        assert (el.inner_text(), el.text_content()) == (shift, shift), cid
         route = " > ".join("%s %s" % (x["action"], x["order_id"]) for x in c["route"])
         el = tid(page, "courier-%s-route" % cid)
         assert (el.inner_text(), el.text_content()) == (route, route), cid

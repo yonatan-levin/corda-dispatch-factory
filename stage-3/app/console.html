@@ -127,6 +127,9 @@ tbody tr:hover { background: var(--accent-soft); }
 .meter i.on { background: var(--accent); }
 .route { line-height: 1.9; }
 .route:empty::before, .opt:empty::before { content: "—"; color: var(--muted); }
+.sub { display: block; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+table.stack td .sub { display: inline; margin-left: 6px; }
+td.late { color: var(--danger); font-weight: 600; }
 .stop {
   display: inline; padding: 1px 7px; border-radius: 6px; background: var(--idle-soft);
   font-size: 13px; white-space: nowrap; box-decoration-break: clone; -webkit-box-decoration-break: clone;
@@ -321,7 +324,7 @@ tbody tr:hover { background: var(--accent-soft); }
     var table = el("table", { "class": "stack" });
     table.appendChild(el("caption", { "class": "vh" }, "Couriers in courier_id order"));
     var thead = el("thead"), hr = el("tr");
-    ["Courier", "Status", "Load", "Route"].forEach(function (t) { hr.appendChild(el("th", { scope: "col" }, t)); });
+    ["Courier", "Status", "Shift", "Load", "Route"].forEach(function (t) { hr.appendChild(el("th", { scope: "col" }, t)); });
     thead.appendChild(hr); table.appendChild(thead);
     var body = el("tbody", { "data-testid": "couriers" });
     list.forEach(function (c) {
@@ -331,6 +334,14 @@ tbody tr:hover { background: var(--accent-soft); }
       var st = el("td", { "data-label": "Status", "class": "lead" });
       st.appendChild(el("span", { "class": "badge s-" + c.status, "data-testid": "courier-" + id + "-status" }, c.status));
       tr.appendChild(st);
+      // Shift: "start-end" in seconds of the day, empty (shown as a dash) when the courier
+      // works all day; the clock times follow outside the tested text.
+      var sh = c.shift && typeof c.shift.start === "number" ? c.shift : null;
+      var sf = el("td", { "data-label": "Shift", "class": "num full" });
+      sf.appendChild(el("span", { "class": "mono opt", "data-testid": "courier-" + id + "-shift" },
+                        sh ? sh.start + "-" + sh.end : ""));
+      sf.appendChild(el("span", { "class": "sub" }, sh ? clock(sh.start) + "–" + clock(sh.end) : "all day"));
+      tr.appendChild(sf);
       var n = (c.order_ids || []).length, k = c.capacity;
       var ld = el("td", { "data-label": "Load", "class": "num full" });
       ld.appendChild(el("span", { "class": "load", "data-testid": "courier-" + id + "-load" }, n + "/" + k));
@@ -365,7 +376,7 @@ tbody tr:hover { background: var(--accent-soft); }
     var table = el("table", { "class": "stack" });
     table.appendChild(el("caption", { "class": "vh" }, "The first 50 orders with the chosen status"));
     var thead = el("thead"), hr = el("tr");
-    ["Order", "Status", "Courier", "Restaurant", "Price", "Promised by"].forEach(function (t) {
+    ["Order", "Status", "Courier", "Restaurant", "Price", "Promised by", "Estimate"].forEach(function (t) {
       hr.appendChild(el("th", { scope: "col" }, t));
     });
     thead.appendChild(hr); table.appendChild(thead);
@@ -384,8 +395,14 @@ tbody tr:hover { background: var(--accent-soft); }
       tr.appendChild(el("td", { "data-label": "Restaurant", "class": "mono half" }, o.restaurant_id));
       tr.appendChild(el("td", { "data-label": "Price", "class": "num half" },
                         typeof o.price === "number" ? shekels(o.price) : ""));
-      tr.appendChild(el("td", { "data-label": "Promised by", "class": "num half" },
-                        typeof o.promised_by === "number" ? clock(o.promised_by) : ""));
+      var pr = el("td", { "data-label": "Promised by", "class": "num half" },
+                  typeof o.promised_by === "number" ? clock(o.promised_by) : "");
+      if (typeof o.scheduled_for === "number") pr.appendChild(el("span", { "class": "sub" }, "scheduled"));
+      tr.appendChild(pr);
+      // The delivery estimate (stage 3): only for orders on their way; late ones are marked.
+      var late = typeof o.eta === "number" && typeof o.promised_by === "number" && o.eta > o.promised_by;
+      tr.appendChild(el("td", { "data-label": "Estimate", "class": "num half" + (late ? " late" : "") },
+                        typeof o.eta === "number" ? clock(o.eta) + (late ? " late" : "") : "—"));
       body.appendChild(tr);
     });
     table.appendChild(body);

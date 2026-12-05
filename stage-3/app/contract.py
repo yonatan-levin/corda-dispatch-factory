@@ -1,4 +1,4 @@
-"""Request contract for the Dispatch HTTP service (stage 2).
+"""Request contract for the Dispatch HTTP service (stage 3).
 
 Everything here is pure: JSON parsing, body and query validation, the caller
 permission table and the signing of exported state documents. The HTTP layer
@@ -23,16 +23,28 @@ KEY_MAX = 200
 CAPACITY_MIN = 1
 CAPACITY_MAX = 4
 CAPACITY_DEFAULT = 1
+RATE_MIN = 5            # seconds_per_block of a traffic entry (stage 3)
+RATE_MAX = 120
+DEFAULT_RATE = 20       # without traffic a block takes 20 s all day
+
+
+def default_traffic():
+    return [{"from": 0, "seconds_per_block": DEFAULT_RATE}]
+
 
 # Constant signing keys: export documents are only meant to round-trip through
 # this service, so a fixed key is enough to reject documents it did not produce.
-EXPORT_FORMAT = "dispatch-state-export/stage-2/v1"
-_EXPORT_KEY = b"dispatch-stage-2/export-signing-key/c41d7e93a05b8f26"
-# Documents exported by the frozen stage-1 service (stage-1/app/contract.py) are
-# accepted for the upgrade: same document shape, stage-1 marker and key.
+EXPORT_FORMAT = "dispatch-state-export/stage-3/v1"
+_EXPORT_KEY = b"dispatch-stage-3/export-signing-key/5e08b1d2f7a94c36"
+# Documents exported by the frozen services of earlier stages (stage-1/ and
+# stage-2/app/contract.py) are accepted for the upgrade: same document shape,
+# each stage's marker under that stage's key only.
+STAGE2_EXPORT_FORMAT = "dispatch-state-export/stage-2/v1"
+_STAGE2_EXPORT_KEY = b"dispatch-stage-2/export-signing-key/c41d7e93a05b8f26"
 STAGE1_EXPORT_FORMAT = "dispatch-state-export/stage-1/v1"
 _STAGE1_EXPORT_KEY = b"dispatch-stage-1/export-signing-key/7f3a9c0e5b2d4861"
-_EXPORT_KEYS = {EXPORT_FORMAT: _EXPORT_KEY, STAGE1_EXPORT_FORMAT: _STAGE1_EXPORT_KEY}
+_EXPORT_KEYS = {EXPORT_FORMAT: _EXPORT_KEY, STAGE2_EXPORT_FORMAT: _STAGE2_EXPORT_KEY,
+                STAGE1_EXPORT_FORMAT: _STAGE1_EXPORT_KEY}
 
 
 class ValidationError(Exception):
@@ -90,11 +102,12 @@ def _is_int(v):
     return type(v) is int  # bool and float are not integers
 
 
-def _object(v, where, fields):
+def _object(v, where, fields, optional=()):
+    """A JSON object with exactly `fields`, plus any of `optional`."""
     if type(v) is not dict:
         raise ValidationError("%s must be a JSON object" % where)
     for k in v:
-        if k not in fields:
+        if k not in fields and k not in optional:
             raise ValidationError("%s has an unknown field %r" % (where, k))
     for k in fields:
         if k not in v:
@@ -133,9 +146,40 @@ def _at(v):
 
 # ----------------------------------------------------------------- reset ----
 
+def _traffic(v):
+    """Stage 3: a non-empty list of {"from", "seconds_per_block"}; the first from is 0, from
+    rises strictly, seconds_per_block is 5..120."""
+    if type(v) is not list or not v:
+        raise ValidationError("traffic must be a non-empty list")
+    out = []
+    for i, e in enumerate(v):
+        where = "traffic[%d]" % i
+        _object(e, where, ("from", "seconds_per_block"))
+        start = _int_range(e["from"], where + ".from", 0)
+        if i == 0 and start != 0:
+            raise ValidationError("traffic[0].from must be 0")
+        if i > 0 and start <= out[-1]["from"]:
+            raise ValidationError("%s.from must be greater than the previous entry's" % where)
+        rate = _int_range(e["seconds_per_block"], where + ".seconds_per_block", RATE_MIN, RATE_MAX)
+        out.append({"from": start, "seconds_per_block": rate})
+    return out
+
+
+def _shift(v, where):
+    """Stage 3: {"start", "end"}, integers with 0 <= start < end."""
+    _object(v, where, ("start", "end"))
+    start = _int_range(v["start"], where + ".start", 0)
+    end = _int_range(v["end"], where + ".end", 0)
+    if not start < end:
+        raise ValidationError("%s.start must be lower than its end" % where)
+    return {"start": start, "end": end}
+
+
 def validate_reset(body):
-    """Validate a /_test/reset body and return a clean copy of it (the seed)."""
-    _object(body, "body", ("restaurants", "couriers", "customers", "ops_token"))
+    """Validate a /_test/reset body and return a clean copy of it (the seed). The clean seed
+    always carries traffic (default: 20 s per block all day) and every courier's capacity
+    (default 1) and shift (default None: on shift all day)."""
+    _object(body, "body", ("restaurants", "couriers", "customers", "ops_token"), ("traffic",))
     for name in ("restaurants", "couriers", "customers"):
         if type(body[name]) is not list:
             raise ValidationError("%s must be a list" % name)
@@ -165,10 +209,7 @@ def validate_reset(body):
     couriers, seen = [], set()
     for i, c in enumerate(body["couriers"]):
         where = "couriers[%d]" % i
-        if type(c) is dict and "capacity" in c:
-            _object(c, where, ("courier_id", "location", "token", "capacity"))
-        else:
-            _object(c, where, ("courier_id", "location", "token"))
+        _object(c, where, ("courier_id", "location", "token"), ("capacity", "shift"))
         cid = _string(c["courier_id"], where + ".courier_id")
         if cid in seen:
             raise ValidationError("%s repeats courier_id %r" % (where, cid))
@@ -181,6 +222,8 @@ def validate_reset(body):
             "capacity": _int_range(c["capacity"], where + ".capacity",
                                    CAPACITY_MIN, CAPACITY_MAX)
                         if "capacity" in c else CAPACITY_DEFAULT,
+            # A courier without a shift is on shift all day (None).
+            "shift": _shift(c["shift"], where + ".shift") if "shift" in c else None,
         })
 
     customers, seen = [], set()
@@ -194,21 +237,48 @@ def validate_reset(body):
         customers.append({"customer_id": uid, "token": token(u["token"], where + ".token")})
 
     ops = token(body["ops_token"], "ops_token")
+    traffic = _traffic(body["traffic"]) if "traffic" in body else default_traffic()
     return {"restaurants": restaurants, "couriers": couriers,
-            "customers": customers, "ops_token": ops}
+            "customers": customers, "ops_token": ops, "traffic": traffic}
+
+
+def validate_stored_seed(seed):
+    """The seed of an export document, from this stage or an earlier one, checked and brought
+    to the stage-3 shape by validate_reset: an earlier stage's seed has no traffic (20 s per
+    block all day), no shifts and, from stage 1, no capacity (1). A clean stage-3 seed stores
+    a courier without a shift as "shift": null, which a reset body cannot carry."""
+    if type(seed) is dict and type(seed.get("couriers")) is list:
+        couriers = []
+        for c in seed["couriers"]:
+            if type(c) is dict and "shift" in c and c["shift"] is None:
+                c = dict(c)
+                del c["shift"]
+            couriers.append(c)
+        seed = dict(seed, couriers=couriers)
+    return validate_reset(seed)
 
 
 # ------------------------------------------------------------- mutations ----
 
-def validate_order(body, restaurant_ids):
-    _object(body, "body", ("restaurant_id", "dropoff", "price", "at"))
+def validate_order(body, prep_seconds):
+    """POST /orders. prep_seconds: {restaurant_id: prep_seconds} of the known restaurants.
+    `scheduled_for` (stage 3) is optional; when present it is an integer no earlier than
+    at + the restaurant's prep_seconds. Returns the call with scheduled_for (None when absent)."""
+    _object(body, "body", ("restaurant_id", "dropoff", "price", "at"), ("scheduled_for",))
     rid = _string(body["restaurant_id"], "restaurant_id", allow_empty=True)
     dropoff = _location(body["dropoff"], "dropoff")
     price = _int_range(body["price"], "price", PRICE_MIN, PRICE_MAX)
     at = _at(body["at"])
-    if rid not in restaurant_ids:
+    scheduled_for = None
+    if "scheduled_for" in body:
+        scheduled_for = _int_range(body["scheduled_for"], "scheduled_for")
+    if rid not in prep_seconds:
         raise ValidationError("restaurant_id %r is not a known restaurant" % rid)
-    return {"restaurant_id": rid, "dropoff": dropoff, "price": price, "at": at}
+    if scheduled_for is not None and scheduled_for < at + prep_seconds[rid]:
+        raise ValidationError("scheduled_for must be at least at + the restaurant's prep_seconds (%d)"
+                              % (at + prep_seconds[rid]))
+    return {"restaurant_id": rid, "dropoff": dropoff, "price": price, "at": at,
+            "scheduled_for": scheduled_for}
 
 
 def validate_report(body):
@@ -339,8 +409,9 @@ def build_export(payload):
 def open_export(doc):
     """Check an import document's marker and signature.
 
-    Returns (format, payload); the format is EXPORT_FORMAT (this service) or
-    STAGE1_EXPORT_FORMAT (the frozen stage-1 service), each with its own key."""
+    Returns (format, payload); the format is EXPORT_FORMAT (this service),
+    STAGE2_EXPORT_FORMAT or STAGE1_EXPORT_FORMAT (the frozen services of the
+    earlier stages), each checked under its own key only."""
     _object(doc, "body", ("format", "mac", "payload"))
     fmt = doc["format"]
     if type(fmt) is not str or fmt not in _EXPORT_KEYS:

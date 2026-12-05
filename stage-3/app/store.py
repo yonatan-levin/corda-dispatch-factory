@@ -1,4 +1,4 @@
-"""Durable storage for the Dispatch service (stage 2).
+"""Durable storage for the Dispatch service (stage 3).
 
 Layout under the data directory:
 

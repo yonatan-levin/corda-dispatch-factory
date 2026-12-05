@@ -1,4 +1,4 @@
-"""HTTP service for Dispatch stage 2.
+"""HTTP service for Dispatch stage 3.
 
 App.handle(method, path_with_query, headers, body_bytes) -> (status, headers, body)
 is the whole request pipeline; the socket server below only moves bytes. Build an
@@ -127,8 +127,8 @@ class App:
         self.engine = engine
         self.idem = idem  # (scope, key) -> (path, digest, status, body_bytes)
         self.tokens = C.token_table(seed)
-        self.restaurant_ids = frozenset(
-            r["restaurant_id"] for r in seed["restaurants"]) if seed else frozenset()
+        self.prep_seconds = {r["restaurant_id"]: r["prep_seconds"]
+                             for r in seed["restaurants"]} if seed else {}
         self.since_snapshot = 0
         self._changed()
 
@@ -179,7 +179,8 @@ class App:
     def _apply(engine, op, a):
         if op == "order":
             return engine.place_order(a["customer_id"], a["restaurant_id"],
-                                      a["dropoff"], a["price"], a["at"])
+                                      a["dropoff"], a["price"], a["at"],
+                                      scheduled_for=a.get("scheduled_for"))
         if op == "report":
             return engine.report(a["courier_id"], a["event"], a["order_id"], a["at"])
         if op == "tick":
@@ -317,10 +318,13 @@ class App:
         key = C.validate_idempotency_key(hdr.get("idempotency-key"))
         doc = C.parse_json(body)
         if route == "orders":
-            v = C.validate_order(doc, self.restaurant_ids)
+            # scheduled_for is checked here, with the body (J4): before the repeated key and
+            # before stale_time, which the engine decides.
+            v = C.validate_order(doc, self.prep_seconds)
             op = "order"
             args = {"customer_id": caller[1], "restaurant_id": v["restaurant_id"],
-                    "dropoff": v["dropoff"], "price": v["price"], "at": v["at"]}
+                    "dropoff": v["dropoff"], "price": v["price"], "at": v["at"],
+                    "scheduled_for": v["scheduled_for"]}
         elif route == "reports":
             v = C.validate_report(doc)
             op = "report"
@@ -401,11 +405,14 @@ class App:
         return 200, JSON_HEADERS, doc
 
     def _import(self, body):
-        """Import a document exported by this service or by the frozen stage-1
-        service. A stage-1 engine state is converted by the engine (from_state
-        accepts version 1); idempotency records are kept byte-exact, so a stage-1
-        response repeats exactly as it was. The durable base holds the converted
-        state, so recovery never converts again."""
+        """Import a document exported by this service or by the frozen stage-1 or
+        stage-2 service, each marker checked under its own key. The seed of an earlier
+        stage gets stage 3's defaults (validate_stored_seed: 20 s per block all day,
+        no shifts); its engine state is converted by the engine (from_state accepts
+        versions 1, 2 and 3). Idempotency records are kept byte-exact, so a response
+        of an earlier stage repeats exactly as it was; the body comparison (path and
+        canonical-body digest) is computed the same way in every stage. The durable
+        base holds the converted state, so recovery never converts again."""
         try:
             _fmt, payload = C.open_export(C.parse_json(body))
             seed, engine_state, idem = _check_payload(payload)
@@ -436,7 +443,7 @@ def _check_payload(payload):
         raise ValidationError("payload has the wrong fields")
     seed = payload["seed"]
     if seed is not None:
-        seed = C.validate_reset(seed)
+        seed = C.validate_stored_seed(seed)
         if type(payload["engine"]) is not dict:
             raise ValidationError("payload engine state is missing")
     elif payload["engine"] is not None or payload["idem"]:
@@ -475,7 +482,7 @@ def handle(method, path_with_query, headers, body_bytes):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
-    server_version = "dispatch/2"
+    server_version = "dispatch/3"
     sys_version = ""
     timeout = 600
 

@@ -1,12 +1,50 @@
-# Dispatch stage 2 — service design notes
+# Dispatch stage 3 — service design notes
 
 The service is split in two: a deterministic engine (`app/engine.py`, `app/policy.py`,
-`app/rules.py`: orders, couriers with capacity and routes, the dispatch policy, shared
-travel pay, the summary and reading the past) and the HTTP service around it
-(`app/server.py`, `app/contract.py`, `app/store.py`, `app/console.html`). This note covers
-the HTTP service; stage 2 changes it in the places listed first. The engine and the policy
-— shared travel pay, the reading of the starting policy, the upgrade's placement of
-stage-1 orders, skipped impossible plans — are described in [`ENGINE.md`](ENGINE.md).
+`app/rules.py`: orders, couriers with capacity, shifts and routes, traffic, the dispatch
+policy, shared travel pay, late reports, delivery estimates, the summary and reading the
+past) and the HTTP service around it (`app/server.py`, `app/contract.py`, `app/store.py`,
+`app/console.html`). This note covers the HTTP service; stages 3 and 2 changed it in the
+places listed first. The engine and the policy are described in [`ENGINE.md`](ENGINE.md).
+
+## What stage 3 changed in the HTTP service
+
+- Reset: an optional `traffic` table (a non-empty list of exactly `{"from",
+  "seconds_per_block"}`, integers, the first `from` 0, `from` strictly rising,
+  `seconds_per_block` 5..120) and an optional courier `shift` (exactly `{"start", "end"}`,
+  integers, `0 <= start < end`). Anything else is `422` and changes nothing. The clean seed
+  always carries `traffic` (`[{"from": 0, "seconds_per_block": 20}]` when absent) and every
+  courier's `shift` (`null` when absent).
+- `POST /orders` accepts an optional `scheduled_for`: an integer (bool, float and `null` are
+  not) no lower than `at` plus the restaurant's `prep_seconds`. It is checked with the rest
+  of the body (`422`), so before the repeated key and before `stale_time`; it travels to the
+  engine and into the journal with the call.
+- The order objects carry `scheduled_for` and `eta`, the courier records `shift`; the
+  engine produces them and the server passes them through. `eta` is worked out by the
+  engine at read time from the current routes, so reads are never cached; only the export
+  is (see State transfer).
+- Late reports: `stale_time` for a report follows the courier's previous report and the
+  order's `dispatched_at` rather than the highest accepted `at`. The engine decides it, in
+  the same place of the check order as before (after the repeated key).
+- `POST /_test/import` accepts the exports of the stage-1, stage-2 and stage-3 services
+  (see State transfer).
+- The console shows each courier's shift (see Console).
+
+Readings the team agreed for stage 3 (checks/stage-3/review/step1-interpretations.md):
+- `"traffic": null`, an empty list or a bool is 422; so is a courier `shift` that is null,
+  a bool or not an object (K5). Clients omit the keys they do not use.
+- The `scheduled_for` bound is body validation (K4). The `prep_seconds` it uses come from
+  the restaurants of the current seed, the same data the engine was built from.
+- Reading the past uses event times (G1): `as_of` shows an order as its recorded times
+  say, so a late report changes what an `as_of` in [the report's `at`, T) shows afterwards.
+- A late `delivered` report sets the order's value from its `delivered_at`, even after it
+  was counted as undelivered past `promised_by + 1800` (G2). A report that is not late and
+  comes after that point still has its lateness above 1,800 s, so it counts
+  `-floor(price/2)`, as before.
+- The ledger split counts blocks, so traffic and late reports do not change it; the ledger
+  lists deliveries in the order their reports were accepted (G3).
+- Ticks and orders with an `at` lower than the highest accepted one stay `stale_time`
+  (G4); only reports follow the late-report rule.
 
 ## What stage 2 changed in the HTTP service
 
@@ -88,12 +126,26 @@ requests, one at a time): p50 1.7 ms, max 23 ms per request; kill -9 restart to 
 ## State transfer
 
 `GET /_test/export` returns `{"format", "mac", "payload"}`. The payload holds the reset
-seed (restaurants, couriers with capacity, customers, tokens), the engine state
-(`Engine.to_state()`, version 2: orders, couriers with routes, ledger, highest accepted
-`at`, the policy's plans) and the idempotency records. `mac` is HMAC-SHA256 under a
-constant key over the canonical JSON of the payload (sorted keys, compact), so the
-document survives a client's JSON round trip. The stage-2 marker is
-`dispatch-state-export/stage-2/v1` with its own key.
+seed (restaurants, couriers with capacity and shift, customers, tokens, traffic), the
+engine state (`Engine.to_state()`, version 3) and the idempotency records. `mac` is
+HMAC-SHA256 under a constant key over the canonical JSON of the payload (sorted keys,
+compact), so the document survives a client's JSON round trip. The stage-3 marker is
+`dispatch-state-export/stage-3/v1` with its own key.
+
+**Upgrade from stage 2 (stage 3).** `POST /_test/import` accepts the documents of all three
+stages, each marker only under its own key: `dispatch-state-export/stage-1/v1`,
+`dispatch-state-export/stage-2/v1` (the frozen services' keys) and stage 3's own. The seed
+of an earlier stage is brought to the stage-3 shape by the reset validation itself
+(`validate_stored_seed`): 20 s per block all day, no shifts, capacity 1 where a stage-1
+seed has none. The engine converts the engine state (`Engine.from_state` reads versions 1,
+2 and 3 and writes 3; stage-2 plans and couriers on their way are carried). The
+idempotency records are kept byte-exact with the comparison every stage computes the same
+way (raw path, SHA-256 of the canonical body), so a stored stage-1 or stage-2 response
+repeats exactly, without `eta`, `scheduled_for` or `shift`, and the same key with another
+body or path is `409 idempotency_key_reuse`. `test_upgrade_from_a_stage2_export` plays a
+day on the frozen `../stage-2` (with stage 2's own test model) in a subprocess, imports its
+export, repeats every stored response, checks the day as stage 2 left it, plays the rest in
+stage 3, then exports, re-imports and restarts.
 
 **Export cache.** In stage 1 every export rebuilt the document under the global lock, so
 10 exports in flight on a 5,000-order day queued behind each other (Reviwer measured up to
@@ -137,6 +189,9 @@ token, together. A 401 or 403 on any of them shows `console-error` and removes e
 of the day; nothing of the day exists in the page before the first successful Open.
 **Refresh** and the status filter read again with the token in the field and the chosen
 filter; only the latest read may render. Summary values are printed as plain decimal
-integers, a load as `held/capacity`, a route as `pickup o4 > dropoff o4`. On screens
+integers, a load as `held/capacity`, a route as `pickup o4 > dropoff o4`, a shift as
+`3600-28800` (seconds of the day, with the clock times beside it; empty, shown as a dash,
+for a courier on shift all day). The orders table also shows each order's delivery
+estimate (`eta`, marked when it is past `promised_by`) and marks scheduled orders. On screens
 narrower than 640 px the tables become compact cards. `tests/test_console.py` drives the
 page in Chromium (Playwright) against the API's own answers.
