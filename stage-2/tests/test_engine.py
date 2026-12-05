@@ -346,7 +346,15 @@ class UnprunedIdleTakesOverPolicy(IdleTakesOver, UnprunedReferencePolicy):
     name = "unpruned-idle-takes-over"
 
 
-UNPRUNED = {"reference": UnprunedReferencePolicy, "idle-takes-over": UnprunedIdleTakesOverPolicy}
+class UnprunedIdleTakesOverLatePolicy(IdleTakesOver, UnprunedReferencePolicy):
+    """S2-E3 with the literal placement."""
+
+    name = "unpruned-idle-takes-over-late"
+    gains_only = True
+
+
+UNPRUNED = {"reference": UnprunedReferencePolicy, "idle-takes-over": UnprunedIdleTakesOverPolicy,
+            "idle-takes-over-late": UnprunedIdleTakesOverLatePolicy}
 
 
 def check_invariants(engine):
@@ -1051,9 +1059,12 @@ def test_every_registered_policy_has_an_unpruned_cross_check():
 
 def test_policy_env_var_selects_and_rejects(monkeypatch):
     seed = make_seed({"r1": ((10, 12), 600)}, {"c1": (3, 40)})
+    assert policy_module.DEFAULT_POLICY == "idle-takes-over-late"     # S2-E3
     monkeypatch.delenv("DISPATCH_POLICY", raising=False)
-    assert Engine(seed).policy.name == "reference"
+    assert Engine(seed).policy.name == "idle-takes-over-late"
     monkeypatch.setenv("DISPATCH_POLICY", "")
+    assert Engine(seed).policy.name == "idle-takes-over-late"
+    monkeypatch.setenv("DISPATCH_POLICY", "reference")     # the starting policy stays selectable
     assert Engine(seed).policy.name == "reference"
     monkeypatch.setenv("DISPATCH_POLICY", "idle-takes-over")     # experiment S2-E1
     assert Engine(seed).policy.name == "idle-takes-over"
@@ -1070,6 +1081,7 @@ class LiteralIdleTakesOverPolicy(ReferencePolicy):
     impossibility tests), every candidate is listed, and the best is taken."""
 
     name = "literal-idle-takes-over"
+    gains_only = False
 
     def __init__(self, engine):
         super().__init__(engine)
@@ -1114,7 +1126,8 @@ class LiteralIdleTakesOverPolicy(ReferencePolicy):
                         if arr_c < t:
                             gain = (late_value(order["price"], arr_c - order["promised_by"])
                                     - late_value(order["price"], t - order["promised_by"]))
-                            candidates.append((-gain, arr_c - t, oid, k))
+                            if gain > 0 or not self.gains_only:
+                                candidates.append((-gain, arr_c - t, oid, k))
             if not candidates:
                 continue
             _, _, oid, k = min(candidates)
@@ -1132,6 +1145,13 @@ class LiteralIdleTakesOverPolicy(ReferencePolicy):
         return out, routes
 
 
+class LiteralIdleTakesOverLatePolicy(LiteralIdleTakesOverPolicy):
+    """S2-E3 read literally: S2-E1 with candidates of positive value gain only."""
+
+    name = "literal-idle-takes-over-late"
+    gains_only = True
+
+
 def test_an_idle_courier_takes_a_planned_order_in_the_same_response():
     # c1 (capacity 1) holds A. B is on time on c1 (after A, dropoff at 900) and on c2 (701), so
     # both rises equal the price; the reference plans B behind A on c1 (lowest courier_id) and
@@ -1139,7 +1159,7 @@ def test_an_idle_courier_takes_a_planned_order_in_the_same_response():
     # takes B in the response that accepts it.
     seed = make_seed({"r1": ((0, 0), 600)}, {"c1": (0, 0), "c2": (10, 0)})
     runs = {}
-    for name in ("reference", "idle-takes-over"):
+    for name in ("reference", "idle-takes-over", "idle-takes-over-late"):
         engine = Engine(seed, policy=name)
         a = place(engine, "r1", xy(5, 0), 9000, 0)[1]
         oa = a["order"]["order_id"]
@@ -1160,6 +1180,12 @@ def test_an_idle_courier_takes_a_planned_order_in_the_same_response():
     check_invariants(engine)
     again = Engine.from_state(json.loads(json.dumps(engine.to_state())), policy="idle-takes-over")
     assert again.to_state() == engine.to_state()
+    # S2-E3: B is on time either way, so the value gain is 0 and the take-over is skipped; B
+    # stays behind A on c1, as with the reference.
+    engine, oa, b = runs["idle-takes-over-late"]
+    assert b["dispatches"] == [] and b["routes"] == []
+    assert engine.policy.plans["c1"] == [(oa, "pickup"), (oa, "dropoff"), (ob, "pickup"), (ob, "dropoff")]
+    assert engine.policy.plans["c2"] == []
 
 
 @pytest.mark.parametrize("world_seed, n_rest, n_cour, lo, hi, n_orders, span, reach, caps, busy", [
@@ -1171,9 +1197,21 @@ def test_an_idle_courier_takes_a_planned_order_in_the_same_response():
 def test_idle_takes_over_matches_its_literal_reading(monkeypatch, world_seed, n_rest, n_cour, lo, hi,
                                                      n_orders, span, reach, caps, busy):
     monkeypatch.setitem(policy_module.POLICIES, LiteralIdleTakesOverPolicy.name, LiteralIdleTakesOverPolicy)
+    monkeypatch.setitem(policy_module.POLICIES, LiteralIdleTakesOverLatePolicy.name,
+                        LiteralIdleTakesOverLatePolicy)
     rng = random.Random(world_seed)
     seed = random_world(rng, n_rest, n_cour, lo, hi, caps=caps)
     orders = random_orders(rng, seed, n_orders, day=span, reach=reach)
+    late = []
+    for name in ("idle-takes-over-late", LiteralIdleTakesOverLatePolicy.name):
+        sim = Sim(Engine(seed, policy=name), orders)
+        sim.run_until(span + 4 * 3600)
+        check_invariants(sim.engine)
+        check_responses(sim.log)
+        late.append(sim)
+    assert late[0].log == late[1].log
+    print(f"\n[world {world_seed}] S2-E3 take-overs {late[1].engine.policy.takeovers}, "
+          f"value {late[0].engine.summary()['value']}")
     sims = []
     for name in ("idle-takes-over", LiteralIdleTakesOverPolicy.name):
         sim = Sim(Engine(seed, policy=name), orders)

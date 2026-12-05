@@ -469,7 +469,11 @@ class IdleTakesOver:
     The engine applies this response's dispatches after dispatch() returns, so a courier
     dispatched to here still shows its old state: an idle one starts at (at, its location),
     which is where and when it leaves.
+
+    gains_only (S2-E3): a candidate also needs a positive value gain.
     """
+
+    gains_only = False
 
     def _arrivals(self, cid, at, taken):
         """[(dropoff time, order_id)] for the planned orders of cid that are still undispatched
@@ -513,6 +517,7 @@ class IdleTakesOver:
         if not arrivals:
             return out, routes
         info = self._info
+        gains_only = self.gains_only
         for c in takers:
             loc = couriers[c]["location"]
             cx, cy = loc["x"], loc["y"]
@@ -527,6 +532,8 @@ class IdleTakesOver:
                     if arr_c >= arr_k:
                         continue
                     gain = late_value(price, arr_c - prom) - late_value(price, arr_k - prom)
+                    if gains_only and gain <= 0:
+                        continue
                     saved = arr_k - arr_c
                     if (best is None or gain > best[0] or (gain == best[0] and (
                             saved > best[1] or (saved == best[1] and oid < best[2])))):
@@ -557,19 +564,29 @@ class IdleTakesOver:
 
 
 class IdleTakesOverPolicy(IdleTakesOver, ReferencePolicy):
-    """Experiment S2-E1 on `reference`."""
+    """Experiment S2-E1 on `reference` (rejected: S2-R1 in the ledger)."""
 
     name = "idle-takes-over"
+
+
+class IdleTakesOverLatePolicy(IdleTakesOver, ReferencePolicy):
+    """Experiment S2-E3, the rework of S2-E1: a take-over needs a positive value gain,
+    late_value(price, arr_c - promised_by) > late_value(price, arr_k - promised_by), so the idle
+    courier is spent only on an order it makes less late. Everything else is S2-E1."""
+
+    name = "idle-takes-over-late"
+    gains_only = True
 
 
 POLICIES = {
     ReferencePolicy.name: ReferencePolicy,
     IdleTakesOverPolicy.name: IdleTakesOverPolicy,
+    IdleTakesOverLatePolicy.name: IdleTakesOverLatePolicy,
 }
 
-# Stage 2 starts from its starting policy (contract I9). `idle-takes-over` is experiment S2-E1
-# (stage 1's E3 re-implemented for plans), selectable for measurement; it is not the default.
-DEFAULT_POLICY = ReferencePolicy.name
+# `reference` (the starting policy, contract I8) and `idle-takes-over` (S2-E1, rejected) stay
+# selectable with DISPATCH_POLICY; the default is S2-E3 `idle-takes-over-late`.
+DEFAULT_POLICY = IdleTakesOverLatePolicy.name
 
 
 def make_policy(name, engine):

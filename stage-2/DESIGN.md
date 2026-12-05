@@ -6,7 +6,9 @@ travel pay, the summary and reading the past) and the HTTP service around it
 (`app/server.py`, `app/contract.py`, `app/store.py`, `app/console.html`). This note covers
 the HTTP service; stage 2 changes it in the places listed first. The engine and the policy
 — shared travel pay, the reading of the starting policy, the upgrade's placement of
-stage-1 orders, skipped impossible plans — are described in [`ENGINE.md`](ENGINE.md).
+stage-1 orders, skipped impossible plans — are described in [`ENGINE.md`](ENGINE.md). The
+default policy is `idle-takes-over-late` (S2-E3, `app/policy.py`); `DISPATCH_POLICY=reference`
+selects the starting policy.
 
 ## What stage 2 changed in the HTTP service
 
