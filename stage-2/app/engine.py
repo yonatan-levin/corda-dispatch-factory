@@ -679,4 +679,9 @@ class Engine:
             plans[cid] = plan
         engine.policy = make_policy(_policy_name(policy), engine)
         engine.policy.load_state({"plans": plans})
+        # R4: an accepted, undispatched stage-1 order in no queue is placed by the stage-2 search
+        # without the acceptance test (it is accepted already); one no plan can take is left to
+        # the rule-4 net. Nothing is dropped.
+        for oid in engine.policy.unplanned():
+            engine.policy.adopt(engine.orders[oid], engine._max_at)
         return engine

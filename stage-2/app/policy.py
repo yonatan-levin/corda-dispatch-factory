@@ -22,6 +22,9 @@ A policy object is attached to one Engine and has this interface:
     forget(order_id)                the engine's rule-4 net dispatched this order outside the policy.
     net_assigned(courier_id, order_id)
                                     ... to this idle courier, with the route [pickup, dropoff].
+    unplanned() -> [order_id]       accepted, undispatched orders in no plan.
+    adopt(order, at) -> bool        place an already accepted order without the acceptance test
+                                    (the stage-1 upgrade, R4); False leaves it to the rule-4 net.
     to_state() -> dict              JSON-serialisable policy state: {"plans": {courier_id: [[order_id,
                                     action], ...]}}. Engine._from_stage1_state builds the same shape.
     load_state(d)                   restore from to_state(), after the engine's own state is loaded.
@@ -34,6 +37,10 @@ from .rules import LATE_LIMIT, SECONDS_PER_BLOCK, late_value
 
 PICKUP = 0
 DROPOFF = 1
+
+
+def _never(rise, price):
+    return False
 
 
 class ReferencePolicy:
@@ -137,8 +144,21 @@ class ReferencePolicy:
 
     # ----------------------------------------------------------------- interface
 
-    def place(self, order, at):
-        """Choose the I8 placement, or refuse.
+    def adopt(self, order, at):
+        """R4: put an order that is already accepted (an undispatched stage-1 order in no queue)
+        where the I8 search puts it, without the acceptance test. False when no plan can take
+        it: it is left to the engine's rule-4 net."""
+        return self.place(order, at, threshold=False)
+
+    def unplanned(self):
+        """Accepted, undispatched orders in no plan, in (placed_at, order_id) order."""
+        engine = self.engine
+        return [oid for oid in engine._order_seq
+                if oid in engine._undispatched and oid not in self._owner]
+
+    def place(self, order, at, threshold=True):
+        """Choose the I8 placement, or refuse. With threshold=False the acceptance test is off
+        (adopt).
 
         The search is pruned without changing its result:
         - Inserting stops never makes a later stop earlier (travel obeys the triangle inequality
@@ -160,8 +180,8 @@ class ReferencePolicy:
         new = self._order_info(order)
         nrx, nry, ndx, ndy, nready, nprom, nprice = new
         nride = SECONDS_PER_BLOCK * (abs(nrx - ndx) + abs(nry - ndy))
-        cannot_accept = self._cannot_accept
-        best = None          # (rise, courier_id, pickup position, dropoff position before old stop)
+        cannot_accept = self._cannot_accept if threshold else _never
+        best = None         # (rise, courier_id, pickup position, dropoff position before old stop)
         best_rise = None
 
         for cid in engine.courier_ids:
@@ -422,9 +442,8 @@ class ReferencePolicy:
                 raise ValueError("policy plan does not follow the courier's route")
             self.plans[cid] = plan
             self._planned[cid] = planned
-        for oid in engine._undispatched:
-            if oid not in self._owner:
-                raise ValueError("an undispatched order is in no plan")
+        # An undispatched order may be in no plan (R4: an upgraded order no plan could take);
+        # the engine's rule-4 net takes it once it is past its promised_by.
 
 
 POLICIES = {

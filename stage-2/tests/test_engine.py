@@ -1224,6 +1224,68 @@ def test_stage_one_state_converts_and_the_day_continues():
     assert Engine.from_state(json.loads(json.dumps(engine.to_state()))).to_state() == engine.to_state()
 
 
+def stage1_state_with_an_unqueued_order(tick_past_promise):
+    """A stage-1 state where c1 is on its way to A and B is accepted, undispatched and (after the
+    edit) in no queue. With tick_past_promise the day is past B's promised_by."""
+    Stage1Engine = load_stage1_engine()
+    seed = make_seed({"r1": ((10, 10), 600)}, {"c1": (10, 10)})
+    e1 = Stage1Engine(seed, policy="reference")
+    a = e1.place_order("u1", "r1", xy(10, 10), 5000, 0)[1]["order"]["order_id"]
+    b = e1.place_order("u1", "r1", xy(10, 10), 5000, 1)[1]["order"]
+    if tick_past_promise:
+        assert e1.tick(b["promised_by"] + 1)[1]["dispatches"] == []   # c1 is not idle
+    state = json.loads(json.dumps(e1.to_state()))
+    assert state["policy"]["state"]["queues"] == {"c1": [b["order_id"]]}
+    state["policy"]["state"]["queues"] = {"c1": []}
+    return state, a, b
+
+
+def test_upgrade_places_an_accepted_stage_one_order_that_is_in_no_queue():
+    state, a, b = stage1_state_with_an_unqueued_order(tick_past_promise=False)
+    engine = Engine.from_state(state, policy="reference")
+    assert engine.policy.plans["c1"] == [(a, "pickup"), (a, "dropoff"),
+                                         (b["order_id"], "pickup"), (b["order_id"], "dropoff")]
+    assert engine.policy.unplanned() == []
+
+
+def test_upgrade_leaves_an_order_no_plan_can_take_to_the_net():
+    state, a, b = stage1_state_with_an_unqueued_order(tick_past_promise=True)
+    engine = Engine.from_state(state, policy="reference")
+    bid = b["order_id"]
+    assert engine.policy.unplanned() == [bid]          # it would leave after promised_by
+    assert engine.get_order(bid)["status"] == "placed"
+    at = b["promised_by"] + 2
+    assert engine.report("c1", "picked_up", a, at)[1]["dispatches"] == []
+    body = engine.report("c1", "delivered", a, at)[1]
+    assert body["dispatches"] == [{"courier_id": "c1", "order_id": bid}]
+    assert engine.stats()["net_dispatches"] == 1
+    check_invariants(engine)
+    assert Engine.from_state(json.loads(json.dumps(engine.to_state()))).to_state() == engine.to_state()
+
+
+def test_courier_id_ties_compare_as_strings():
+    # c10 and c2 are equally placed; "c10" < "c2" as strings.
+    engine = Engine(make_seed({"r1": ((100, 100), 600)}, {"c2": (100, 100), "c10": (100, 100)}),
+                    policy="reference")
+    body = place(engine, "r1", xy(110, 100), 5000, 0)[1]
+    assert body["dispatches"] == [{"courier_id": "c10", "order_id": body["order"]["order_id"]}]
+    assert [c["courier_id"] for c in engine.list_couriers()["couriers"]] == ["c10", "c2"]
+
+
+def test_summary_as_of_max_at_is_byte_identical_and_pay_survives_a_mid_leg_round_trip():
+    rng = random.Random(17)
+    seed = random_world(rng, 15, 8, 150, 250, caps=(2, 4))
+    sim = Sim(Engine(seed, policy="reference"), random_orders(rng, seed, 300, day=2 * 3600, reach=20))
+    sim.run_until(3600 + 11)
+    engine = sim.engine
+    assert json.dumps(engine.summary(as_of=engine.max_at)) == json.dumps(engine.summary())
+    state = json.loads(json.dumps(engine.to_state()))
+    assert any(p > 0 for _, p in state["pay"])           # orders with shared pay mid-leg
+    assert any(c["departed_at"] is not None for c in state["couriers"])
+    again = Engine.from_state(state)
+    assert again._pay == engine._pay and again.to_state() == engine.to_state()
+
+
 DETERMINISM_SCRIPT = r"""
 import hashlib, json, random, sys
 sys.path.insert(0, sys.argv[1])
