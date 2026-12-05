@@ -1,27 +1,36 @@
-"""Dispatch stage-2 domain engine: orders, couriers with capacity and routes, dispatches, shared
-travel pay, the day's value, and reads of the day as it stood earlier (as_of).
+"""Dispatch stage-3 domain engine: orders (some scheduled), couriers with capacity, routes and
+shifts, traffic, dispatches, shared travel pay, late reports, delivery estimates, the day's value,
+and reads of the day as it stood earlier (as_of).
 
 Pure and deterministic: no I/O, no wall clock, no randomness, no iteration over sets. The same
 state and the same call give the same result and the same state in any process, so a caller may
 rebuild an engine by replaying its accepted calls.
 
 The caller (the HTTP layer) has already done authentication, permissions, body validation
-(types, ranges, unknown fields, unknown restaurant_id, the as_of range) and the idempotency
-lookup. Each mutation here checks stale_time first, then the state the request needs in spec
-order, then applies the change and runs the policy. A refusal changes nothing. max_at rises only
-with a 200/201.
+(types, ranges, unknown fields, unknown restaurant_id, scheduled_for >= at + prep_seconds, the
+as_of range) and the idempotency lookup. Each mutation here checks stale_time first, then the
+state the request needs in spec order, then applies the change and runs the policy. A refusal
+changes nothing.
+
+T, the highest accepted at after a request (shared contract J1-J10): the request's at, except
+for a late report (a report whose at is below the highest accepted at, J5), where it is the
+unchanged earlier maximum. Dispatches are made at T; a courier is on shift for a dispatch at the
+request's own at (J3).
 
 Every mutation returns (status, body); a refusal body is
 {"error": {"code": ..., "message": ...}}. A 200/201 body carries "dispatches" and "routes".
 
-Couriers (stage-2 spec, "Capacity" and "Routes"):
+Couriers (stage-2 spec, "Capacity" and "Routes"; stage 3 "Shifts", "Late reports"):
 - A courier holds an order from its dispatch until its delivery; it holds at most `capacity`.
 - Its route is the ordered list of stops it still has to make, (order_id, "pickup"|"dropoff").
 - It is on its way from any response that leaves it with a non-empty route until it reports the
-  route's first stop (contract I3). `departed_at` records when its current leg started: the `at`
-  of the response that started it, from its `location` then (a location changes only on a
-  report). While it is on its way, a new route must keep the same first stop. The response to its
-  own report may reorder all of its remaining stops; `departed_at` is None meanwhile.
+  route's first stop. Its departure state is (`departed_at`, `location`): the T of the response
+  that set it out for its current first stop, and where it was then. A location changes only on
+  a report and every report resets the departure, so the departure location is always the
+  courier's location (after a late report: the stop, left at T). While it is on its way, a new
+  route must keep the same first stop. The response to its own report may reorder all of its
+  remaining stops; `departed_at` is None meanwhile.
+- A courier whose shift has ended keeps its orders and its route, and reports as before.
 """
 
 import copy
@@ -29,10 +38,10 @@ import os
 from bisect import bisect_right
 
 from .policy import DEFAULT_POLICY, make_policy
-from .rules import (LATE_LIMIT, PROMISE_SLACK, blocks, late_value, leg_share, penalty, split_price,
-                    travel_seconds)
+from .rules import LATE_LIMIT, PROMISE_SLACK, Traffic, blocks, late_value, leg_share, penalty, split_price
 
-STATE_VERSION = 2
+STATE_VERSION = 3
+STAGE2_STATE_VERSION = 2
 STAGE1_STATE_VERSION = 1
 ORDER_STATUSES = ("placed", "dispatched", "picked_up", "delivered")
 STOP_ACTIONS = ("pickup", "dropoff")
@@ -48,9 +57,17 @@ def _error(status, code, message):
     return status, {"error": {"code": code, "message": message}}
 
 
-def _order_view(order):
+def _order_record(order):
+    """A copy of the stored order: the stage-3 order object without its read-time eta."""
     out = dict(order)
     out["dropoff"] = dict(order["dropoff"])
+    return out
+
+
+def _order_view(order, eta=None):
+    """The stage-3 order object (J4, J6): the stored order with its eta."""
+    out = _order_record(order)
+    out["eta"] = eta
     return out
 
 
@@ -59,7 +76,7 @@ def _stops_view(route):
 
 
 def _courier_view(courier):
-    """The stage-2 courier record, in the spec's field order."""
+    """The stage-3 courier record: the stage-2 fields in the spec's order, then shift (J3)."""
     route = courier["route"]
     if route:
         first_oid, first_action = route[0]
@@ -67,6 +84,7 @@ def _courier_view(courier):
     else:
         first_oid, status = None, "idle"
     loc = courier["location"]
+    shift = courier["shift"]
     return {
         "courier_id": courier["courier_id"],
         "status": status,
@@ -76,7 +94,14 @@ def _courier_view(courier):
         "capacity": courier["capacity"],
         "order_ids": list(courier["order_ids"]),
         "route": _stops_view(route),
+        "shift": None if shift is None else {"start": shift["start"], "end": shift["end"]},
     }
+
+
+def on_shift(courier, t):
+    """J3: start <= t < end; a courier without a shift is on shift all day."""
+    shift = courier["shift"]
+    return shift is None or shift["start"] <= t < shift["end"]
 
 
 def _policy_name(explicit):
@@ -95,16 +120,25 @@ def _status_from_times(dispatched_at, picked_up_at, delivered_at):
     return "placed"
 
 
+def _legacy_seed(seed):
+    """J7: a stage-1 or stage-2 day has no traffic table and no shifts."""
+    seed = copy.deepcopy(seed)
+    seed.pop("traffic", None)
+    for c in seed["couriers"]:
+        c.pop("shift", None)
+    return seed
+
+
 class Engine:
     """See the module docstring. `seed` is the validated POST /_test/reset body."""
 
     def __init__(self, seed, policy=None):
         self._load_seed(seed)
         self._max_at = 0
-        self.orders = {}            # order_id -> order object (the §6 shape)
+        self.orders = {}            # order_id -> stored order (the order object without eta)
         self._order_seq = []        # order ids sorted by (placed_at, order_id)
         self._undispatched = {}     # order_id -> True, accepted and not yet dispatched
-        self._ledger = []           # §9 entries in delivered-report order
+        self._ledger = []           # §9 entries in the order delivered reports were accepted
         self._ledger_pos = {}       # order_id -> index in _ledger
         self._pay = {}              # order_id -> agorot of shared travel so far, orders on board
         self._next_id = 1
@@ -116,6 +150,8 @@ class Engine:
 
     def _load_seed(self, seed):
         self._seed = copy.deepcopy(seed)
+        self.traffic = Traffic(seed.get("traffic"))
+        self.rate = self.traffic.rate
         self.restaurants = {}
         for r in seed["restaurants"]:
             self.restaurants[r["restaurant_id"]] = {
@@ -127,14 +163,22 @@ class Engine:
             capacity = c.get("capacity", 1)
             if type(capacity) is not int or not CAPACITY_MIN <= capacity <= CAPACITY_MAX:
                 raise ValueError(f"courier {c['courier_id']!r} has an invalid capacity")
+            shift = c.get("shift")
+            if shift is not None:
+                start, end = shift["start"], shift["end"]
+                if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                    raise ValueError(f"courier {c['courier_id']!r} has an invalid shift")
+                shift = {"start": start, "end": end}
             self.couriers[c["courier_id"]] = {
                 "courier_id": c["courier_id"],
                 "location": {"x": c["location"]["x"], "y": c["location"]["y"]},
                 "delivered_count": 0,
                 "capacity": capacity,
+                "shift": shift,
                 "order_ids": [],        # held orders, in dispatch order
                 "route": [],            # [(order_id, "pickup"|"dropoff"), ...]
-                "departed_at": None,    # start of the current leg while on its way, else None
+                "departed_at": None,    # T of the response that set it out, while on its way
+                "last_report_at": None,  # at of its previous accepted report (J5)
             }
         self.courier_ids = sorted(self.couriers)
         self.customer_ids = sorted(c["customer_id"] for c in seed["customers"])
@@ -142,6 +186,9 @@ class Engine:
     @property
     def max_at(self):
         return self._max_at
+
+    def on_shift(self, courier_id, t):
+        return on_shift(self.couriers[courier_id], t)
 
     def _new_order_id(self):
         return f"{ORDER_ID_PREFIX}{self._next_id:0{ORDER_ID_WIDTH}d}"
@@ -157,18 +204,29 @@ class Engine:
             return self.restaurants[order["restaurant_id"]]["location"]
         return order["dropoff"]
 
+    def promise(self, restaurant_id, dropoff, ready_at):
+        """J1: promised_by = ready_at + rate(ready_at) × blocks(restaurant, drop-off) + 900."""
+        rloc = self.restaurants[restaurant_id]["location"]
+        return ready_at + self.rate(ready_at) * blocks(rloc, dropoff) + PROMISE_SLACK
+
     # ------------------------------------------------------------------ mutations
 
-    def place_order(self, customer_id, restaurant_id, dropoff, price, at):
-        """POST /orders. 201 {"order", "dispatches", "routes"} or 409 stale_time / no_capacity."""
+    def place_order(self, customer_id, restaurant_id, dropoff, price, at, scheduled_for=None):
+        """POST /orders. 201 {"order", "dispatches", "routes"} or 409 stale_time / no_capacity.
+
+        scheduled_for (J4): None, or an int >= at + prep_seconds; then ready_at = scheduled_for.
+        """
         if restaurant_id not in self.restaurants:
             # The caller validates this (§4); kept as a guard, ahead of stale_time like a body check.
             return _error(422, "validation_failed", "unknown restaurant_id")
+        restaurant = self.restaurants[restaurant_id]
+        if scheduled_for is not None and (type(scheduled_for) is not int
+                                          or scheduled_for < at + restaurant["prep_seconds"]):
+            # The caller validates this (J4); kept as a guard, ahead of stale_time like a body check.
+            return _error(422, "validation_failed", "scheduled_for is earlier than at + prep_seconds")
         if at < self._max_at:
             return _error(409, "stale_time", f"at {at} is lower than the highest accepted at {self._max_at}")
-        restaurant = self.restaurants[restaurant_id]
-        ready_at = at + restaurant["prep_seconds"]
-        promised_by = ready_at + travel_seconds(restaurant["location"], dropoff) + PROMISE_SLACK
+        ready_at = at + restaurant["prep_seconds"] if scheduled_for is None else scheduled_for
         order = {
             "order_id": self._new_order_id(),
             "customer_id": customer_id,
@@ -178,11 +236,12 @@ class Engine:
             "status": "placed",
             "placed_at": at,
             "ready_at": ready_at,
-            "promised_by": promised_by,
+            "promised_by": self.promise(restaurant_id, dropoff, ready_at),
             "courier_id": None,
             "dispatched_at": None,
             "picked_up_at": None,
             "delivered_at": None,
+            "scheduled_for": scheduled_for,
         }
         # The policy decides before anything is recorded; a refusal consumes nothing.
         if not self.policy.place(order, at):
@@ -197,15 +256,17 @@ class Engine:
             seq.insert(bisect_right(seq, self._order_key(order), key=lambda o: self._order_key(self.orders[o])), oid)
         self._undispatched[oid] = True
         self._max_at = at
-        dispatches, routes = self._settle(at, None)
-        return 201, {"order": _order_view(order), "dispatches": dispatches, "routes": routes}
+        dispatches, routes = self._settle(at, None, at)
+        return 201, {"order": self._view(order), "dispatches": dispatches, "routes": routes}
 
     def report(self, courier_id, event, order_id, at):
         """POST /couriers/{id}/reports. 200 {"courier", "dispatches", "routes"} or 409.
 
-        Refusals in the spec's order: the courier does not hold the order (wrong_order), the
-        event's stop is not the first stop of its route (wrong_state), picked_up before ready_at
-        (not_ready).
+        stale_time (J5): at is below the at of this courier's previous accepted report, or, for
+        picked_up, below the order's dispatched_at. A report below the highest accepted at is
+        otherwise accepted and takes effect at its own at. Then, in the spec's order: the courier
+        does not hold the order (wrong_order), the event's stop is not the first stop of its route
+        (wrong_state), picked_up before ready_at (not_ready).
         """
         if courier_id not in self.couriers:
             # The caller checks path ids (§4); kept as a guard, in the same place in the order.
@@ -213,29 +274,33 @@ class Engine:
         if event not in ("picked_up", "delivered"):
             # The caller validates this (§4); kept as a guard, ahead of stale_time like a body check.
             return _error(422, "validation_failed", "unknown event")
-        if at < self._max_at:
-            return _error(409, "stale_time", f"at {at} is lower than the highest accepted at {self._max_at}")
         courier = self.couriers[courier_id]
+        last = courier["last_report_at"]
+        if last is not None and at < last:
+            return _error(409, "stale_time", f"at {at} is lower than this courier's previous report at {last}")
+        order = self.orders.get(order_id)
+        if (event == "picked_up" and order is not None and order["dispatched_at"] is not None
+                and at < order["dispatched_at"]):
+            return _error(409, "stale_time", f"at {at} is lower than the order's dispatched_at {order['dispatched_at']}")
         if order_id not in courier["order_ids"]:
             return _error(409, "wrong_order", "the courier does not hold this order")
         action = "pickup" if event == "picked_up" else "dropoff"
         route = courier["route"]
         if not route or route[0] != (order_id, action):
             return _error(409, "wrong_state", "this stop is not the first stop of the courier's route")
-        order = self.orders[order_id]
         if event == "picked_up" and at < order["ready_at"]:
             return _error(409, "not_ready", f"the order is ready at {order['ready_at']}")
 
         # Shared travel: the leg from where the courier left to this stop is split between the
         # orders on board when it left (picked up, not yet delivered).
         stop_loc = self.stop_location(order_id, action)
-        share = 0
         on_board = [o for o in courier["order_ids"] if self.orders[o]["status"] == "picked_up"]
         if on_board:
             share = leg_share(blocks(courier["location"], stop_loc), len(on_board))
             for o in on_board:
                 self._pay[o] += share
         courier["location"] = {"x": stop_loc["x"], "y": stop_loc["y"]}
+        courier["last_report_at"] = at
         route.pop(0)
         courier["departed_at"] = None   # it has arrived and has not left yet
         if action == "pickup":
@@ -263,8 +328,9 @@ class Engine:
             self._totals[1] += c_part
             self._totals[2] += p_part
         self.policy.reported(courier_id, order_id, action)
-        self._max_at = at
-        dispatches, routes = self._settle(at, courier_id)
+        if at > self._max_at:
+            self._max_at = at   # a late report leaves the highest accepted at where it was
+        dispatches, routes = self._settle(self._max_at, courier_id, at)
         return 200, {"courier": _courier_view(courier), "dispatches": dispatches, "routes": routes}
 
     def tick(self, at):
@@ -272,16 +338,18 @@ class Engine:
         if at < self._max_at:
             return _error(409, "stale_time", f"at {at} is lower than the highest accepted at {self._max_at}")
         self._max_at = at
-        dispatches, routes = self._settle(at, None)
+        dispatches, routes = self._settle(at, None, at)
         return 200, {"dispatches": dispatches, "routes": routes}
 
-    def _dispatch(self, courier_id, order_id, at):
-        """Invariants 1-3: an accepted, undispatched order to a courier holding fewer orders than
-        its capacity. The order's pickup and dropoff go to the end of the courier's route."""
+    def _dispatch(self, courier_id, order_id, at, request_at):
+        """Invariants 1-3 and J3: an accepted, undispatched order to a courier on shift at the
+        request's at, holding fewer orders than its capacity. The order's pickup and dropoff go to
+        the end of the courier's route; dispatched_at is T."""
         courier = self.couriers.get(courier_id)
         if (courier is None or order_id not in self._undispatched
-                or len(courier["order_ids"]) >= courier["capacity"]):
-            # A policy bug; never answer with a dispatch that breaks §1 rules 1-3.
+                or len(courier["order_ids"]) >= courier["capacity"]
+                or not on_shift(courier, request_at)):
+            # A policy bug; never answer with a dispatch that breaks §1 rules 1-3 or J3.
             raise RuntimeError(f"invalid dispatch {courier_id} -> {order_id}")
         del self._undispatched[order_id]
         order = self.orders[order_id]
@@ -317,30 +385,32 @@ class Engine:
             seen[stop] = True
         return True
 
-    def _settle(self, at, reporter):
-        """Run after every successful mutation: the policy's dispatches and routes, then the
-        rule-4 net. Returns (dispatches, routes) for the response body.
+    def _settle(self, at, reporter, request_at):
+        """Run after every successful mutation, at T (`at`): the policy's dispatches and routes,
+        then the rule-4 net. Returns (dispatches, routes) for the response body.
 
         Routes (contract I2): one item for every courier whose route this response changed
         (dispatched to, reordered, or the reporter, whose report removed a stop), with its full
         route after the response, in courier_id order.
 
-        Rule 4 (§1): no response leaves a courier idle (holding no order) while an accepted order
-        is undispatched past its promised_by. "Past" is read as at > promised_by. The net
-        dispatches such orders, oldest promised_by first (then order_id), each to the nearest
-        idle courier (travel from the courier's location to the restaurant, ties by courier_id),
-        with the route [pickup, dropoff], and takes them out of the policy's plans (contract I7).
-        Under the reference policy in a world that follows its routes it should never fire; it is
-        counted so the measurement can see it.
+        Rule 4 (§1, stage 3 "Shifts", J3): no response leaves a courier who is on shift at the
+        request's at idle (holding no order) while an accepted order is undispatched with
+        promised_by < T. The net dispatches such orders, oldest promised_by first (then order_id),
+        each to the nearest such courier (blocks from the courier's location to the restaurant,
+        ties by courier_id), with the route [pickup, dropoff], and takes them out of the policy's
+        plans (contract I7). It is counted so the measurement can see it.
+
+        A courier given a route here that was not on its way sets out now: departed_at = T, from
+        its location (after a late report: the stop it reported).
         """
         couriers = self.couriers
         touched = {}
         if reporter is not None:
             touched[reporter] = True
-        planned, new_routes = self.policy.dispatch(at, reporter)
+        planned, new_routes = self.policy.dispatch(at, reporter, request_at)
         dispatches = []
         for cid, oid in planned:
-            dispatches.append(self._dispatch(cid, oid, at))
+            dispatches.append(self._dispatch(cid, oid, at, request_at))
             touched[cid] = True
         for cid, stops in new_routes.items():
             courier = couriers.get(cid)
@@ -356,16 +426,17 @@ class Engine:
 
         overdue = [oid for oid in self._undispatched if self.orders[oid]["promised_by"] < at]
         if overdue:
-            idle = [cid for cid in self.courier_ids if not couriers[cid]["order_ids"]]
+            idle = [cid for cid in self.courier_ids
+                    if not couriers[cid]["order_ids"] and on_shift(couriers[cid], request_at)]
             overdue.sort(key=lambda oid: (self.orders[oid]["promised_by"], oid))
             for oid in overdue:
                 if not idle:
                     break
                 rloc = self.restaurants[self.orders[oid]["restaurant_id"]]["location"]
-                cid = min(idle, key=lambda c: (travel_seconds(couriers[c]["location"], rloc), c))
+                cid = min(idle, key=lambda c: (blocks(couriers[c]["location"], rloc), c))
                 idle.remove(cid)
                 self.policy.forget(oid)
-                dispatches.append(self._dispatch(cid, oid, at))
+                dispatches.append(self._dispatch(cid, oid, at, request_at))
                 self.policy.net_assigned(cid, oid)
                 touched[cid] = True
                 self._net_dispatches += 1
@@ -376,21 +447,75 @@ class Engine:
             if not courier["route"]:
                 courier["departed_at"] = None
             elif courier["departed_at"] is None:
-                courier["departed_at"] = at   # it leaves now, from its location
+                courier["departed_at"] = at   # it leaves now (T), from its location
             routes.append({"courier_id": cid, "stops": _stops_view(courier["route"])})
         return dispatches, routes
+
+    # ------------------------------------------------------------------ delivery estimates
+
+    def route_etas(self, courier_id):
+        """J6: {order_id: eta} for the dropoffs of the courier's route, replayed from its
+        departure state: arrive = depart + rate(depart) × blocks; made = max(arrive, max_at, and
+        ready_at at a pickup); it leaves the next stop when it has made one."""
+        c = self.couriers[courier_id]
+        route = c["route"]
+        out = {}
+        if not route:
+            return out
+        t = c["departed_at"]
+        if t is None:   # only between a report and its _settle; reads never see it
+            t = self._max_at
+        loc = c["location"]
+        x, y = loc["x"], loc["y"]
+        floor = self._max_at
+        rate = self.rate
+        orders = self.orders
+        for oid, action in route:
+            s = self.stop_location(oid, action)
+            t += rate(t) * (abs(x - s["x"]) + abs(y - s["y"]))
+            if t < floor:
+                t = floor
+            if action == "pickup":
+                ready = orders[oid]["ready_at"]
+                if t < ready:
+                    t = ready
+            else:
+                out[oid] = t
+            x, y = s["x"], s["y"]
+        return out
+
+    def eta(self, order_id):
+        """J6: the order's eta now, or None unless it is dispatched or picked up."""
+        order = self.orders[order_id]
+        if order["status"] not in ("dispatched", "picked_up"):
+            return None
+        return self.route_etas(order["courier_id"])[order_id]
+
+    def _view(self, order, cache=None):
+        """The current order object with its eta; `cache` keeps route_etas within one read."""
+        if order["status"] not in ("dispatched", "picked_up"):
+            return _order_view(order)
+        cid = order["courier_id"]
+        if cache is None:
+            etas = self.route_etas(cid)
+        else:
+            etas = cache.get(cid)
+            if etas is None:
+                etas = cache[cid] = self.route_etas(cid)
+        return _order_view(order, etas[order["order_id"]])
 
     # ------------------------------------------------------------------ reads
 
     def get_order(self, order_id, as_of=None):
         """The order, or None when it is unknown. With as_of, the order as it stood then: None
         when it was placed later; event fields recorded later are null, courier_id is null if it
-        was not dispatched by then, and status follows from those fields (contract I4)."""
+        was not dispatched by then, status follows from those fields (contract I4), and eta is
+        null (J6)."""
         order = self.orders.get(order_id)
         if order is None:
             return None
         if as_of is None:
-            return _order_view(order)
+            return self._view(order)
         return self._order_as_of(order, as_of)
 
     @staticmethod
@@ -429,6 +554,7 @@ class Engine:
             start = bisect_right(seq, self._order_key(anchor), key=lambda o: self._order_key(self.orders[o]))
         out = []
         has_more = False
+        cache = {}
         for i in range(start, len(seq)):
             order = self.orders[seq[i]]
             if status is not None and order["status"] != status:
@@ -436,11 +562,12 @@ class Engine:
             if len(out) == limit:
                 has_more = True
                 break
-            out.append(_order_view(order))
+            out.append(self._view(order, cache))
         return {"orders": out, "has_more": has_more}
 
     def ledger(self, limit=50, after=None):
-        """{"entries", "has_more"} in delivered-report order; None when `after` is not in the ledger."""
+        """{"entries", "has_more"} in the order delivered reports were accepted; None when `after`
+        is not in the ledger."""
         start = 0
         if after is not None:
             pos = self._ledger_pos.get(after)
@@ -452,7 +579,8 @@ class Engine:
 
     @staticmethod
     def _value_as_of(order, as_of):
-        """§9 value of one accepted order as of `as_of`, or None when it has none yet."""
+        """§9 value of one accepted order as of `as_of`, or None when it has none yet. A late
+        report's delivered_at counts from its own at (J5)."""
         delivered_at = order["delivered_at"]
         if delivered_at is not None and delivered_at <= as_of:
             return late_value(order["price"], delivered_at - order["promised_by"])
@@ -488,7 +616,7 @@ class Engine:
         for oid in self._order_seq:
             order = self.orders[oid]
             if order["placed_at"] > as_of:
-                break   # _order_seq is in placed_at order
+                break   # _order_seq is in placed_at order (placement never goes back in time)
             accepted += 1
             v = self._value_as_of(order, as_of)
             if v is not None:
@@ -496,8 +624,9 @@ class Engine:
         delivered = 0
         totals = [0, 0, 0]
         for e in self._ledger:
+            # Late reports: the ledger is in acceptance order, not delivered_at order (J5).
             if self.orders[e["order_id"]]["delivered_at"] > as_of:
-                break   # the ledger is in delivered order, and times never go back
+                continue
             delivered += 1
             totals[0] += e["restaurant"]
             totals[1] += e["courier"]
@@ -535,7 +664,7 @@ class Engine:
             "seed": copy.deepcopy(self._seed),
             "max_at": self._max_at,
             "next_id": self._next_id,
-            "orders": [_order_view(self.orders[oid]) for oid in self._order_seq],
+            "orders": [_order_record(self.orders[oid]) for oid in self._order_seq],
             "couriers": couriers,
             "pay": [[oid, self._pay[oid]] for oid in sorted(self._pay)],
             "ledger": [dict(e) for e in self._ledger],
@@ -545,27 +674,36 @@ class Engine:
 
     @classmethod
     def from_state(cls, state, policy=None):
-        """Rebuild an engine from to_state(), or convert a stage-1 engine state (version 1,
-        contract I5). Raises ValueError on a document it cannot use."""
+        """Rebuild an engine from to_state() (version 3), or convert a stage-2 (version 2) or
+        stage-1 (version 1) engine state (J7). Raises ValueError on a document it cannot use."""
         try:
-            if isinstance(state, dict) and state.get("version") == STAGE1_STATE_VERSION:
+            version = state.get("version") if isinstance(state, dict) else None
+            if version == STAGE1_STATE_VERSION:
                 return cls._from_stage1_state(state, policy)
-            return cls._from_state(state)
+            if version in (STAGE2_STATE_VERSION, STATE_VERSION):
+                return cls._from_state(state)
+            raise ValueError("invalid engine state: unknown version")
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
             raise ValueError(f"invalid engine state: {exc!r}") from exc
 
     @classmethod
-    def _load_common(cls, state):
-        """Seed, clock, orders and ledger: the parts both state versions share."""
+    def _load_common(cls, state, legacy):
+        """Seed, clock, orders and ledger: the parts every state version shares. `legacy`: a
+        stage-1 or stage-2 state, whose orders are not scheduled and whose day has no traffic and
+        no shifts (J7)."""
         engine = cls.__new__(cls)
-        engine._load_seed(state["seed"])
+        engine._load_seed(_legacy_seed(state["seed"]) if legacy else state["seed"])
         engine._max_at = int(state["max_at"])
         engine._next_id = int(state["next_id"])
         engine.orders = {}
         engine._order_seq = []
         engine._undispatched = {}
         for o in state["orders"]:
-            order = _order_view(o)
+            order = _order_record(o)
+            order.pop("eta", None)
+            if legacy:
+                order.pop("scheduled_for", None)
+            order.setdefault("scheduled_for", None)
             if order["status"] not in ORDER_STATUSES or order["order_id"] in engine.orders:
                 raise ValueError("invalid engine state: bad order")
             engine.orders[order["order_id"]] = order
@@ -584,6 +722,19 @@ class Engine:
             engine._totals[2] += e["platform"]
         engine._net_dispatches = int(state.get("net_dispatches", 0))
         engine._pay = {}
+        # J5: a courier's previous accepted report is its latest stop; every report sets its at
+        # on an order the courier was dispatched (no order changes courier).
+        for order in engine.orders.values():
+            cid = order["courier_id"]
+            if cid is None:
+                continue
+            courier = engine.couriers.get(cid)
+            if courier is None:
+                raise ValueError("invalid engine state: an order names an unknown courier")
+            for name in ("picked_up_at", "delivered_at"):
+                t = order[name]
+                if t is not None and (courier["last_report_at"] is None or t > courier["last_report_at"]):
+                    courier["last_report_at"] = int(t)
         return engine
 
     def _check_holdings(self):
@@ -609,9 +760,9 @@ class Engine:
 
     @classmethod
     def _from_state(cls, state):
-        if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
-            raise ValueError("invalid engine state: unknown version")
-        engine = cls._load_common(state)
+        """Version 3, or a stage-2 state (version 2): its plans and on-its-way state carry over;
+        no order is scheduled, no courier has a shift, a block takes 20 s all day (J7)."""
+        engine = cls._load_common(state, legacy=state["version"] == STAGE2_STATE_VERSION)
         for c in state["couriers"]:
             courier = engine.couriers[c["courier_id"]]
             courier["location"] = {"x": int(c["location"]["x"]), "y": int(c["location"]["y"])}
@@ -633,14 +784,14 @@ class Engine:
 
     @classmethod
     def _from_stage1_state(cls, state, policy):
-        """Contract I5: a stage-1 engine state continues as a stage-2 day.
+        """Contract I5 then J7: a stage-1 engine state continues through the stage-2 conversion.
 
         Every courier has capacity 1. A to_pickup courier holds its order with the route
         [pickup, dropoff] and is on its way since the order's dispatched_at; a to_dropoff courier
         holds it with [dropoff], on its way since picked_up_at from the restaurant (its stage-1
         location). The ledger is kept. The stage-1 policy queues become plan tails, in queue
-        order, for the stage-2 policy (DISPATCH_POLICY, or the default)."""
-        engine = cls._load_common(state)
+        order, for the policy (DISPATCH_POLICY, or the default)."""
+        engine = cls._load_common(state, legacy=True)
         for c in engine.couriers.values():
             if c["capacity"] != 1:
                 raise ValueError("invalid engine state: a stage-1 courier has a capacity")
@@ -679,9 +830,9 @@ class Engine:
             plans[cid] = plan
         engine.policy = make_policy(_policy_name(policy), engine)
         engine.policy.load_state({"plans": plans})
-        # R4: an accepted, undispatched stage-1 order in no queue is placed by the stage-2 search
-        # without the acceptance test (it is accepted already); one no plan can take is left to
-        # the rule-4 net. Nothing is dropped.
+        # R4: an accepted, undispatched stage-1 order in no queue is placed by the search without
+        # the acceptance test (it is accepted already); one no plan can take is left to the
+        # rule-4 net. Nothing is dropped.
         for oid in engine.policy.unplanned():
             engine.policy.adopt(engine.orders[oid], engine._max_at)
         return engine

@@ -1,22 +1,26 @@
-"""Dispatch policies (stage 2). Selected by the DISPATCH_POLICY environment variable (engine.py).
+"""Dispatch policies (stage 3). Selected by the DISPATCH_POLICY environment variable (engine.py).
 
-`reference` is the stage-2 starting policy ("A starting policy" in stage-2.md), implemented as
-the team agreed to read it (shared contract I8). It is the zero mark of the stage-2 score and
-the stage-2 fallback, so it must stay runnable beside any improved policy
-(DISPATCH_POLICY=reference). The stage-1 experiment policies are not carried into stage 2 (I9).
+`reference` is the stage-3 starting policy ("A starting policy" in stage-3.md): the stage-2
+reference (shared contract I8 with D1, R4 and R6) with exactly the spec's three changes, as the
+team reads them (J9). It is the zero mark of the stage-3 score and the stage-3 fallback, so it
+must stay runnable beside any improved policy (DISPATCH_POLICY=reference). Nothing is carried
+from stage 2's experiments (J10).
 
 A policy object is attached to one Engine and has this interface:
 
-    place(order, at) -> bool        decide on a new order; when it returns True it has recorded the
-                                    order in its own state. When it returns False it changed nothing.
-    dispatch(at, reporter) -> (dispatches, routes)
-                                    after a successful mutation: dispatches [(courier_id, order_id)]
-                                    the engine applies in order (each courier holding fewer orders
-                                    than its capacity, each order accepted and undispatched, no
-                                    order twice), then routes {courier_id: [(order_id, action)]}
-                                    replacing those couriers' routes. A courier on its way keeps its
-                                    next stop; `reporter` (the courier whose report this response
-                                    answers, or None) has not left yet and may be reordered freely.
+    place(order, at) -> bool        decide on a new order at T = at; when it returns True it has
+                                    recorded the order in its own state. When it returns False it
+                                    changed nothing.
+    dispatch(at, reporter, request_at) -> (dispatches, routes)
+                                    after a successful mutation, at T = at: dispatches
+                                    [(courier_id, order_id)] the engine applies in order (each
+                                    courier on shift at request_at, the request's own at, holding
+                                    fewer orders than its capacity, each order accepted and
+                                    undispatched, no order twice), then routes {courier_id:
+                                    [(order_id, action)]} replacing those couriers' routes. A
+                                    courier on its way keeps its next stop; `reporter` (the courier
+                                    whose report this response answers, or None) has not left yet
+                                    and may be reordered freely.
     reported(courier_id, order_id, action)
                                     the courier made this stop (called before dispatch).
     forget(order_id)                the engine's rule-4 net dispatched this order outside the policy.
@@ -33,10 +37,12 @@ Determinism: no clock, no randomness, no iteration over sets; couriers are alway
 courier_id order (Python string order, character by character).
 """
 
-from .rules import LATE_LIMIT, SECONDS_PER_BLOCK, late_value
+from .rules import LATE_LIMIT, late_value
 
 PICKUP = 0
 DROPOFF = 1
+# Stage 3: an order is not dispatched earlier than this many seconds before its ready_at.
+DISPATCH_LEAD = 1800
 
 
 def _never(rise, price):
@@ -44,32 +50,39 @@ def _never(rise, price):
 
 
 class ReferencePolicy:
-    """The stage-2 starting policy (contract I8).
+    """The stage-3 starting policy (contract I8 with D1, R4, R6, and J9's three changes).
 
     - A courier's plan is the stops of its route followed by a pickup and a dropoff for every
       order planned for it and not yet dispatched, in one list in the order the courier is to make
       them. A plan's held stops, in plan order, are always the courier's route. A courier on its
       way always has its route's first stop as the first stop of its plan.
-    - Start: an idle courier starts at (at, its location). A courier on its way makes its first
-      stop at departed_at + travel(location, stop), at a pickup no earlier than ready_at, and no
-      earlier than `at` (it has not reported it yet); then the stops in turn: a stop is made
-      travel(previous stop, stop) after the previous one, a pickup no earlier than ready_at.
+    - Travel: a leg that leaves at t takes rate(t) × blocks (J1, J9 change 1).
+    - Start: an idle courier starts at (max(T, shift.start), its location) (J9 change 2). A courier
+      on its way makes its first stop at departed_at + rate(departed_at) × blocks(location,
+      stop), at a pickup no earlier than ready_at, and no earlier than T (it has not reported it
+      yet); after a late report its departure is (T, the stop). Then the stops in turn: a stop is
+      made travel(previous stop, stop, the time it left) after the previous one, a pickup no
+      earlier than ready_at.
     - Impossible if more orders are on board than the capacity at any point, if it leaves for a
-      pickup after the order's promised_by (the on-its-way first leg has already left and is not
-      re-checked), or if any order would arrive more than 1,800 s late.
+      pickup after the order's promised_by, if it leaves for the pickup of an order it does not
+      hold at or after the end of its shift (J9 change 2; stops of held orders after the end are
+      allowed), or if any order would arrive more than 1,800 s late. The on-its-way first leg
+      has already left and is not re-checked.
     - Value: the sum of the §9 values of the plan's orders at their dropoff times.
     - Placement: the new pickup at position i and dropoff at j > i of the new plan, both after
       the fixed first stop of a courier on its way, on every courier; rise = new value - old
       value; the highest rise wins; ties go to the lowest courier_id, then the earliest pickup
       position, then the earliest dropoff position. Accept iff 4 * rise >= 3 * price. A courier
-      whose plan is impossible takes no order: every insertion into it is impossible too.
-    - Dispatch, after every successful mutation: each courier with room (holding fewer orders
-      than its capacity), in courier_id order, is dispatched its planned orders with the earliest
-      pickups, up to its room, in pickup order. The route of a courier dispatched to, and of the
-      reporter, becomes the plan's stops of the orders it holds, in plan order.
-    - A reporter with no room may be left with a plan whose first stop is an undispatched order's
-      pickup. It is on its way to its route's first stop, so that stop moves to the front of the
-      plan (team reading: the plan follows what the courier does next).
+      whose plan is impossible takes no order (R6).
+    - Dispatch, after every successful mutation at T: each courier with room (holding fewer
+      orders than its capacity) that is on shift at the request's at, in courier_id order, is
+      dispatched its planned orders in plan order, passing over any with T < ready_at - 1800, up
+      to its room (J9 change 3). A courier off shift is dispatched nothing; its planned orders
+      wait. The route of a courier dispatched to, and of the reporter, becomes the plan's stops
+      of the orders it holds, in plan order.
+    - D1: when a route's first stop is not the plan's first stop (a reporter with no room, or a
+      courier whose first planned order was passed over), that stop moves to the front of the
+      plan: the plan follows what the courier does next.
     """
 
     name = "reference"
@@ -89,18 +102,30 @@ class ReferencePolicy:
         d = order["dropoff"]
         return (r["x"], r["y"], d["x"], d["y"], order["ready_at"], order["promised_by"], order["price"])
 
+    def _pickup_limit(self, cid, promised_by):
+        """The latest time cid may leave for the pickup of an order it does not hold: not after
+        promised_by, and before the end of its shift (J9)."""
+        shift = self.engine.couriers[cid]["shift"]
+        if shift is not None and shift["end"] - 1 < promised_by:
+            return shift["end"] - 1
+        return promised_by
+
     def _compiled(self, cid):
-        """The plan as (x, y, kind, ready_at, promised_by, price) per stop."""
+        """The plan as (x, y, kind, ready_at, promised_by, price, limit) per stop; limit is the
+        latest time to leave for a pickup (promised_by for a held order, _pickup_limit for one the
+        courier does not hold yet)."""
         comp = self._comp.get(cid)
         if comp is None:
             info = self._info
+            orders = self.engine.orders
             comp = []
             for oid, action in self.plans[cid]:
                 rx, ry, dx, dy, ready, prom, price = info[oid]
                 if action == "pickup":
-                    comp.append((rx, ry, PICKUP, ready, prom, price))
+                    lim = self._pickup_limit(cid, prom) if orders[oid]["status"] == "placed" else prom
+                    comp.append((rx, ry, PICKUP, ready, prom, price, lim))
                 else:
-                    comp.append((dx, dy, DROPOFF, ready, prom, price))
+                    comp.append((dx, dy, DROPOFF, ready, prom, price, prom))
             self._comp[cid] = comp
         return comp
 
@@ -118,9 +143,13 @@ class ReferencePolicy:
                 on += 1
         dep = c["departed_at"]
         if dep is None:
-            return 0, at, loc["x"], loc["y"], on, on <= c["capacity"]
-        sx, sy, kind, ready, prom, price = self._compiled(cid)[0]
-        t = dep + SECONDS_PER_BLOCK * (abs(loc["x"] - sx) + abs(loc["y"] - sy))
+            t = at
+            shift = c["shift"]
+            if shift is not None and t < shift["start"]:
+                t = shift["start"]
+            return 0, t, loc["x"], loc["y"], on, on <= c["capacity"]
+        sx, sy, kind, ready, prom, price, lim = self._compiled(cid)[0]
+        t = dep + engine.traffic.rate(dep) * (abs(loc["x"] - sx) + abs(loc["y"] - sy))
         if kind == PICKUP:
             if t < ready:
                 t = ready
@@ -160,44 +189,55 @@ class ReferencePolicy:
         """Choose the I8 placement, or refuse. With threshold=False the acceptance test is off
         (adopt).
 
-        The search is pruned without changing its result:
-        - Inserting stops never makes a later stop earlier (travel obeys the triangle inequality
-          and waits only grow) and the §9 value never rises with lateness, so every other order's
-          change in value is <= 0: a candidate's rise is at most the new order's own value plus
-          the (non-positive) changes found so far, and only falls as the walk goes on.
-        - For a fixed pickup position, a later dropoff position never makes the new order arrive
-          earlier, and adds orders delayed by the pickup alone, so that bound only falls with the
-          dropoff position.
-        - The earliest the new pickup can be made by a courier is from its start state (any later
-          position is further along a path, by the triangle inequality), which bounds the new
-          order's value on that courier before its plan is walked.
+        The search is pruned without changing its result. Bounds on arrival times use
+        floor_rate(t), the lowest rate in force at or after t: d blocks covered by legs that all
+        leave at t or later take at least floor_rate(t) × d seconds (the Manhattan triangle
+        inequality). Bounds on value use G[k], the most the old orders from stop k on could gain.
+        - When the rate never falls during the day (traffic.monotone), leaving later never arrives
+          earlier and a detour is never faster, so inserting stops never makes a later stop
+          earlier; the §9 value never rises with lateness, so every other order's change in value
+          is <= 0 and G is 0. When the rate can fall, G[k] is the sum of price - value over the old
+          dropoffs from k on.
+        - A candidate's rise is at most the new order's own value (bounded by its earliest
+          arrival) plus the changes found so far plus G of the stops not walked yet.
+        - For a fixed pickup position, a later dropoff position never lets the new order arrive
+          earlier than floor_rate-bound from the current state, so the bound at dropoff
+          position j covers every later j.
+        - The earliest the new pickup can be made by a courier is bounded from its start state,
+          which bounds the new order's value on that courier.
         A candidate is dropped as soon as it can neither strictly beat the best rise so far (ties
-        keep the earlier courier and positions) nor be accepted. A rise equal to the price cannot
-        be beaten, so the search stops there. test_engine.py checks the pruned search against an
-        unpruned one.
+        keep the earlier courier and positions) nor be accepted. With a monotone table a rise equal
+        to the price cannot be beaten, so the search stops there. test_engine.py checks the pruned
+        search against an unpruned one, with rising and falling traffic tables.
         """
         engine = self.engine
+        traffic = engine.traffic
+        rate = traffic.rate
+        floor_rate = traffic.floor_rate
+        mono = traffic.monotone
         new = self._order_info(order)
         nrx, nry, ndx, ndy, nready, nprom, nprice = new
-        nride = SECONDS_PER_BLOCK * (abs(nrx - ndx) + abs(nry - ndy))
+        nride = abs(nrx - ndx) + abs(nry - ndy)     # blocks
         cannot_accept = self._cannot_accept if threshold else _never
         best = None         # (rise, courier_id, pickup position, dropoff position before old stop)
         best_rise = None
+        stop_at = nprice if mono else None      # a rise that cannot be beaten
 
         for cid in engine.courier_ids:
             cap = engine.couriers[cid]["capacity"]
+            nlim = self._pickup_limit(cid, nprom)
             s, t0, x0, y0, on0, ok = self._start(cid, at)
-            if not ok:
+            if not ok or t0 > nlim:
                 continue
             # Bound from the start state: the earliest the new order can arrive on this courier.
-            tp = t0 + SECONDS_PER_BLOCK * (abs(x0 - nrx) + abs(y0 - nry))
+            tp = t0 + floor_rate(t0) * (abs(x0 - nrx) + abs(y0 - nry))
             if tp < nready:
                 tp = nready
-            late = tp + nride - nprom
+            late = tp + floor_rate(tp) * nride - nprom
             if late > LATE_LIMIT:
                 continue
             bound = late_value(nprice, late)
-            if cannot_accept(bound, nprice) or (best is not None and bound <= best_rise):
+            if mono and (cannot_accept(bound, nprice) or (best is not None and bound <= best_rise)):
                 continue
 
             # Walk the old plan from the start state: the state after each stop and each value.
@@ -213,12 +253,12 @@ class ReferencePolicy:
                 T[0], X[0], Y[0], ON[0] = t, x, y, on
             feasible = True
             for k in range(s, n):
-                sx, sy, kind, ready, prom, price = comp[k]
+                sx, sy, kind, ready, prom, price, lim = comp[k]
                 if kind == PICKUP:
-                    if t > prom:
+                    if t > lim:
                         feasible = False
                         break
-                    t += SECONDS_PER_BLOCK * (abs(x - sx) + abs(y - sy))
+                    t += rate(t) * (abs(x - sx) + abs(y - sy))
                     if t < ready:
                         t = ready
                     on += 1
@@ -226,7 +266,7 @@ class ReferencePolicy:
                         feasible = False
                         break
                 else:
-                    t += SECONDS_PER_BLOCK * (abs(x - sx) + abs(y - sy))
+                    t += rate(t) * (abs(x - sx) + abs(y - sy))
                     late = t - prom
                     if late > LATE_LIMIT:
                         feasible = False
@@ -236,7 +276,14 @@ class ReferencePolicy:
                 x, y = sx, sy
                 T[k], X[k], Y[k], ON[k] = t, x, y, on
             if not feasible:
-                continue
+                continue    # R6: a courier whose plan is impossible takes no order
+            G = [0] * (n + 1)
+            if not mono:
+                for k in range(n - 1, s - 1, -1):
+                    G[k] = G[k + 1] + (comp[k][5] - V[k] if comp[k][2] == DROPOFF else 0)
+                ub = bound + G[s]
+                if cannot_accept(ub, nprice) or (best is not None and ub <= best_rise):
+                    continue
 
             for i in range(s, n + 1):
                 # State before old stop i.
@@ -244,77 +291,89 @@ class ReferencePolicy:
                     t, x, y, on = t0, x0, y0, on0
                 else:
                     t, x, y, on = T[i - 1], X[i - 1], Y[i - 1], ON[i - 1]
-                if t > nprom:
-                    break       # it would leave for the new pickup after promised_by; times only grow
+                if t > nlim:
+                    break       # it would leave for the new pickup too late; times only grow
                 if on >= cap:
                     continue
-                mt = t + SECONDS_PER_BLOCK * (abs(x - nrx) + abs(y - nry))
+                mt = t + rate(t) * (abs(x - nrx) + abs(y - nry))
                 if mt < nready:
                     mt = nready
                 mx, my, mon = nrx, nry, on + 1
                 mid = 0         # value change of the old stops between the new pickup and dropoff
                 for j in range(i, n + 1):
                     # The new dropoff before old stop j.
-                    td = mt + SECONDS_PER_BLOCK * (abs(mx - ndx) + abs(my - ndy))
+                    dd = abs(mx - ndx) + abs(my - ndy)
+                    td = mt + rate(mt) * dd
                     late = td - nprom
-                    if late > LATE_LIMIT:
-                        break
-                    rise = late_value(nprice, late) + mid
-                    if cannot_accept(rise, nprice) or (best is not None and rise <= best_rise):
-                        break
-                    ok = True
-                    t2, x2, y2 = td, ndx, ndy
-                    for k in range(j, n):
-                        if k > 0 and t2 == T[k - 1] and x2 == X[k - 1] and y2 == Y[k - 1]:
-                            break   # same state as before: the rest of the plan is unchanged
-                        sx, sy, kind, ready, prom, price = comp[k]
-                        if kind == PICKUP:
-                            if t2 > prom:
+                    late_lb = late if mono else mt + floor_rate(mt) * dd - nprom
+                    if late_lb > LATE_LIMIT:
+                        break   # no later dropoff position arrives in time either
+                    gj = G[j]
+                    ub = late_value(nprice, late_lb) + mid + gj
+                    if cannot_accept(ub, nprice) or (best is not None and ub <= best_rise):
+                        break   # nor can any later dropoff position win
+                    ok = False
+                    if late <= LATE_LIMIT:
+                        rise = late_value(nprice, late) + mid
+                        ok = not (cannot_accept(rise + gj, nprice)
+                                  or (best is not None and rise + gj <= best_rise))
+                        if ok:
+                            t2, x2, y2 = td, ndx, ndy
+                            for k in range(j, n):
+                                if k > 0 and t2 == T[k - 1] and x2 == X[k - 1] and y2 == Y[k - 1]:
+                                    break   # same state as before: the rest of the plan is unchanged
+                                sx, sy, kind, ready, prom, price, lim = comp[k]
+                                if kind == PICKUP:
+                                    if t2 > lim:
+                                        ok = False
+                                        break
+                                    t2 += rate(t2) * (abs(x2 - sx) + abs(y2 - sy))
+                                    if t2 < ready:
+                                        t2 = ready
+                                else:
+                                    t2 += rate(t2) * (abs(x2 - sx) + abs(y2 - sy))
+                                    late2 = t2 - prom
+                                    if late2 > LATE_LIMIT:
+                                        ok = False
+                                        break
+                                    rise += late_value(price, late2) - V[k]
+                                    rest = rise + G[k + 1]
+                                    if cannot_accept(rest, nprice) or (best is not None and rest <= best_rise):
+                                        ok = False
+                                        break
+                                x2, y2 = sx, sy
+                            if ok and not mono and (cannot_accept(rise, nprice)
+                                                    or (best is not None and rise <= best_rise)):
                                 ok = False
+                        if ok:
+                            best = (rise, cid, i, j)
+                            best_rise = rise
+                            if stop_at is not None and rise >= stop_at:
                                 break
-                            t2 += SECONDS_PER_BLOCK * (abs(x2 - sx) + abs(y2 - sy))
-                            if t2 < ready:
-                                t2 = ready
-                        else:
-                            t2 += SECONDS_PER_BLOCK * (abs(x2 - sx) + abs(y2 - sy))
-                            late = t2 - prom
-                            if late > LATE_LIMIT:
-                                ok = False
-                                break
-                            rise += late_value(price, late) - V[k]
-                            if cannot_accept(rise, nprice) or (best is not None and rise <= best_rise):
-                                ok = False
-                                break
-                        x2, y2 = sx, sy
-                    if ok:
-                        best = (rise, cid, i, j)
-                        best_rise = rise
-                        if rise >= nprice:
-                            break
                     if j == n:
                         break
                     # Old stop j stays between the new pickup and dropoff for every later j.
-                    sx, sy, kind, ready, prom, price = comp[j]
+                    sx, sy, kind, ready, prom, price, lim = comp[j]
                     if kind == PICKUP:
-                        if mt > prom:
+                        if mt > lim:
                             break
-                        mt += SECONDS_PER_BLOCK * (abs(mx - sx) + abs(my - sy))
+                        mt += rate(mt) * (abs(mx - sx) + abs(my - sy))
                         if mt < ready:
                             mt = ready
                         mon += 1
                         if mon > cap:
                             break
                     else:
-                        mt += SECONDS_PER_BLOCK * (abs(mx - sx) + abs(my - sy))
+                        mt += rate(mt) * (abs(mx - sx) + abs(my - sy))
                         late = mt - prom
                         if late > LATE_LIMIT:
                             break
                         mid += late_value(price, late) - V[j]
                         mon -= 1
                     mx, my = sx, sy
-                if best_rise is not None and best_rise >= nprice:
+                if stop_at is not None and best_rise is not None and best_rise >= stop_at:
                     break
-            if best_rise is not None and best_rise >= nprice:
+            if stop_at is not None and best_rise is not None and best_rise >= stop_at:
                 break
 
         if best is None:    # no possible placement passes the acceptance test
@@ -335,8 +394,10 @@ class ReferencePolicy:
         self._planned[cid] += 1
         self._drop_comp(cid)
 
-    def dispatch(self, at, reporter):
+    def dispatch(self, at, reporter, request_at=None):
         engine = self.engine
+        if request_at is None:
+            request_at = at
         couriers = engine.couriers
         orders = engine.orders
         out = []
@@ -345,9 +406,11 @@ class ReferencePolicy:
             c = couriers[cid]
             room = c["capacity"] - len(c["order_ids"])
             take = []
-            if room > 0 and self._planned[cid]:
+            if room > 0 and self._planned[cid] and engine.on_shift(cid, request_at):
                 for oid, action in self.plans[cid]:
                     if action == "pickup" and orders[oid]["status"] == "placed":
+                        if at < orders[oid]["ready_at"] - DISPATCH_LEAD:
+                            continue    # too early: passed over, it waits in the plan
                         take.append(oid)
                         if len(take) == room:
                             break
@@ -355,6 +418,8 @@ class ReferencePolicy:
                 continue
             for oid in take:
                 out.append((cid, oid))
+            if take:
+                self._drop_comp(cid)    # its pickups' limits change once it holds them
             self._planned[cid] -= len(take)
             held = {}
             for oid in c["order_ids"]:
@@ -364,7 +429,8 @@ class ReferencePolicy:
             plan = self.plans[cid]
             route = [stop for stop in plan if stop[0] in held]
             if route and plan[0] != route[0]:
-                # A reporter with no room: it is on its way to its route's first stop.
+                # D1: a reporter with no room, or a courier whose first planned order was passed
+                # over: it is on its way to its route's first stop.
                 plan.remove(route[0])
                 plan.insert(0, route[0])
                 self._drop_comp(cid)
@@ -450,7 +516,7 @@ POLICIES = {
     ReferencePolicy.name: ReferencePolicy,
 }
 
-# Stage 2 starts from its starting policy; the carried stage-1 change (E3) is off (contract I9).
+# Stage 3 starts from its starting policy; nothing is carried from stage 2 (J10).
 DEFAULT_POLICY = ReferencePolicy.name
 
 
