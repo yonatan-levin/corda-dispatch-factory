@@ -30,10 +30,10 @@ class ReferencePolicy:
     - One queue per courier, holding accepted, undispatched orders.
     - When and where a courier is next free:
         idle       -> (at, its location)
-        to_pickup  -> (max(dispatched_at + travel(location at dispatch, R), ready_at) + travel(R, D), D)
-        to_dropoff -> (picked_up_at + travel(R, D), D)
-      and a free time earlier than `at` is floored to `at`. A courier's location only changes on
-      a report, so its current location is its location at dispatch.
+        to_pickup  -> (max(dispatched_at + travel(location at dispatch, R), ready_at, at) + travel(R, D), D)
+        to_dropoff -> (max(picked_up_at + travel(R, D), at), D)
+      A courier's location only changes on a report, so its current location is its location
+      at dispatch.
     - The queue is carried in turn: dispatch time t = previous free time,
       pickup = max(t + travel(pos, R), ready_at), arrival = pickup + travel(R, D), worth the §9
       value for late = arrival - promised_by.
@@ -43,6 +43,15 @@ class ReferencePolicy:
       lowest courier_id, then the earliest position. Accept iff 4 * rise >= 3 * price.
     - After each successful request, each idle courier with a queue is dispatched the first
       order in its queue, couriers in courier_id order.
+
+    When reality drifts from the plan (a courier reports later than the plan assumed), a queue
+    that was possible can become impossible. Chosen behaviour: the queue is kept as it is and
+    is never reordered; while it is impossible, placement skips that courier, because every
+    insertion into an impossible queue is impossible too; its orders are still dispatched in
+    turn when the courier is idle. An order in it that passes its promised_by undispatched is
+    taken by the engine's rule-4 net as soon as any courier is idle, and leaves the queue
+    (engine._settle, forget()). In a world that follows the dispatches this never happens: the
+    net count stays 0.
     """
 
     name = "reference"
@@ -64,7 +73,15 @@ class ReferencePolicy:
         return (rx, ry, dx, dy, order["ready_at"], order["promised_by"], order["price"], ride)
 
     def _next_free(self, courier_id, at):
-        """(time, x, y) at which the courier is next free, floored to `at`."""
+        """(time, x, y) at which the courier is next free, never before `at`.
+
+        idle:       (at, location)
+        to_pickup:  pickup = max(dispatched_at + travel(location, R), ready_at, at);
+                    free = pickup + travel(R, D), at D. A courier that has not reported its
+                    pickup yet cannot pick up before `at`, so the floor applies at the pickup
+                    step (team refinement after Reviwer's early check).
+        to_dropoff: free = max(picked_up_at + travel(R, D), at), at D.
+        """
         engine = self.engine
         c = engine.couriers[courier_id]
         status = c["status"]
@@ -78,11 +95,9 @@ class ReferencePolicy:
         ride = SECONDS_PER_BLOCK * (abs(rx - dx) + abs(ry - dy))
         if status == "to_pickup":
             reach = o["dispatched_at"] + SECONDS_PER_BLOCK * (abs(loc["x"] - rx) + abs(loc["y"] - ry))
-            t = max(reach, o["ready_at"]) + ride
+            t = max(reach, o["ready_at"], at) + ride
         else:  # to_dropoff
-            t = o["picked_up_at"] + ride
-        if t < at:
-            t = at
+            t = max(o["picked_up_at"] + ride, at)
         return t, dx, dy
 
     # ----------------------------------------------------------------- interface

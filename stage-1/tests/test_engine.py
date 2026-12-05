@@ -487,6 +487,22 @@ def test_rule_4_net_dispatches_overdue_order_to_idle_courier():
     check_invariants(engine)
 
 
+def test_next_free_is_floored_at_the_pickup_step_and_at_delivery():
+    # c1 at the restaurant; A rides 1000 s. Planned: pickup at 600 (ready), free at 1600.
+    engine = Engine(make_seed({"r1": ((10, 10), 600)}, {"c1": (10, 10)}), policy="reference")
+    a = place(engine, "r1", xy(10, 60), 5000, 0)[1]["order"]["order_id"]
+    assert engine.policy._next_free("c1", 0) == (1600, 10, 60)
+    # c1 has not reported its pickup by 2000: it cannot pick up before 2000, so free = 3000.
+    assert engine.policy._next_free("c1", 2000) == (3000, 10, 60)
+    assert engine.report("c1", "picked_up", a, 2000)[0] == 200
+    assert engine.policy._next_free("c1", 2000) == (3000, 10, 60)
+    # Picked up and still not delivered past the planned arrival: free = at.
+    assert engine.policy._next_free("c1", 3500) == (3500, 10, 60)
+    # A tick that dispatches nothing still raises the highest accepted at.
+    assert engine.tick(3500) == (200, {"dispatches": []})
+    assert engine.max_at == 3500
+
+
 def test_reference_never_needs_the_net_and_keeps_invariants_on_a_followed_day():
     rng = random.Random(7)
     seed = random_world(rng, 30, 20)
