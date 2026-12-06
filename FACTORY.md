@@ -79,7 +79,7 @@ For the frozen candidate, the report records passing host and isolated harness c
 
 | Stage | Decision | Seats' reported confirmation result |
 |---|---|---|
-| 1 | Keep `idle-takes-over`; reject five other candidates. | Mean gain +6.14 over five sealed days. |
+| 1 | Keep `idle-takes-over`; reject five other candidates. | Mean gain +6.14 over 4 sealed days. (Day 5 could not be scored. The starting policy already earned the full sum of order prices there (15,352,500 of 15,352,500), so there was nothing to gain.)|
 | 2 | Reject S2-E1 and S2-E3; freeze the reviewed fallback. | S2-E1 failed the dispatch and mandates' no-regression rule despite its positive mean. |
 | 3 | Keep `replan-scheduled`. | Mean gain +8.21 over five sealed days. |
 | 4 | Reimplement `replan-scheduled` for the new requirements and confirm it again. | Mean gain +8.53 over five sealed days; +7.01 over eleven design days; no day below the reference. |
