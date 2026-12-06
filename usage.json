@@ -1,0 +1,15 @@
+{
+  "workspace": "/opt/band/band-work",
+  "sessions": 8,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 5060,
+      "cache_write": 7320849,
+      "cache_read": 553369673,
+      "output": 3063975,
+      "first": "2026-12-05T14:56:27.941Z",
+      "last": "2026-12-05T22:53:17.282Z",
+      "sessions": 8
+    }
+  }
+}
